@@ -726,7 +726,7 @@ function renderAccount(view) {
     return;
   }
   view.innerHTML = `
-    <div class="page-title"><h1 class="t-display">Your Jainin's account</h1><p>One account for every shop: the cafes, cakes and pastries, the Bistro and Belle & Bloom.</p></div>
+    <div class="page-title"><h1 class="t-display">Your Jainin's account</h1><p>One account for every shop: the cafes, cakes and pastries, the Bistro and Belle & Blooms.</p></div>
     <div class="grid wide" style="align-items:start">
       <form class="card stack" id="login">
         <h2>Sign in</h2>
