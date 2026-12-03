@@ -118,14 +118,14 @@ async function renderOrder(view, id) {
         <div class="muted small">${esc(o.merchant_name)} · placed ${when(o.created_at)}${o.placed_by_staff ? ' by admin' : ''}${o.dispatched_at ? ` · dispatched ${when(o.dispatched_at)}` : ''}</div>
         <div><b>${esc(o.customer_name)}</b> · ${esc(o.customer_contact)}</div>
         <div>${esc(label(o.fulfillment))}${o.address ? ': ' + esc(o.address) : ''}${o.schedule_at ? `<br><span class="muted small">Wanted: ${esc(o.schedule_at.replace('T', ' '))}</span>` : ''}</div>
-        ${o.notes ? `<div class="card" style="background:#fffbeb">📝 ${esc(o.notes)}</div>` : ''}
+        ${o.notes ? `<div class="card" style="background:#fffbeb"><b>Note:</b> ${esc(o.notes)}</div>` : ''}
         <h3>Dispatch checklist</h3>
         <div>${o.items.map((i) => `<label class="line" style="font-weight:400;cursor:pointer">
             <span><input type="checkbox" data-item="${i.id}" ${i.checked ? 'checked' : ''} style="width:auto;margin-right:.5rem">${i.qty} × ${esc(i.name)}</span><span></span><span class="right">${peso(i.price * i.qty)}</span></label>`).join('')}</div>
         <div class="row between small"><span>Subtotal</span><span>${peso(o.subtotal)}</span></div>
         ${o.delivery_fee ? `<div class="row between small"><span>Delivery</span><span>${peso(o.delivery_fee)}</span></div>` : ''}
         <div class="row between"><b>Total</b><b class="price">${peso(o.total)}</b></div>
-        <button class="btn ghost" id="print">🖨️ Print checklist (58mm thermal)</button>
+        <button class="btn ghost" id="print">Print checklist (58mm thermal)</button>
       </div>
       <div class="stack">
         <div class="card stack"><h3>Order status</h3>

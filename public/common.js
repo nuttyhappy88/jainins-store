@@ -1,3 +1,4 @@
+import { icon, merchantIcon } from './icons.js';
 // Shared helpers for storefront and staff pages
 export const $ = (sel, el = document) => el.querySelector(sel);
 export const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -15,7 +16,15 @@ export function when(iso) {
 }
 
 export const label = (s) => String(s || '').replace(/_/g, ' ');
-export const pill = (s) => `<span class="pill ${esc(s)}">${esc(label(s))}</span>`;
+
+// Status badges: always a word (design system), colour only reinforces it
+const STATUS = {
+  pending: ['wait', 'Waiting for store'], confirmed: ['go', 'Confirmed'], preparing: ['go', 'Preparing'],
+  dispatched: ['go', 'On the way'], delivered: ['ok', 'Delivered'], completed: ['ok', 'Completed'], cancelled: ['', 'Cancelled'],
+  unpaid: ['', 'Unpaid'], pending_verification: ['wait', 'Pending verification'], verified: ['ok', 'Payment verified'], rejected: ['bad', 'Payment rejected'],
+  downpayment_paid: ['ok', 'Down payment paid'],
+};
+export const pill = (s) => { const [c, t] = STATUS[s] || ['', label(s)]; return `<span class="pill ${c}">${esc(t)}</span>`; };
 
 export async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -40,6 +49,7 @@ export function toast(msg, isError = false) {
   if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.append(el); }
   el.textContent = msg;
   el.className = 'show' + (isError ? ' err' : '');
+  el.setAttribute('role', isError ? 'alert' : 'status');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = ''; }, 3500);
 }
@@ -61,7 +71,7 @@ export function onSubmit(form, handler) {
   });
 }
 
-export const brandIcon = (m) => ({ bistro: '🍽️', flowers: '💐' }[m?.kind] || (/(cake|pastr)/i.test(m?.brand || '') ? '🍰' : '☕'));
+export const brandIcon = (m, size = 40) => icon(merchantIcon(m), size, 'ph');
 
 // 58mm thermal checklist for an order
 export function printChecklist(order) {
