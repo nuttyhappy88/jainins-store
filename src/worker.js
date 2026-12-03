@@ -577,11 +577,18 @@ async function route(request, env, url) {
     const cur = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(mid).first();
     if (!cur) fail(404, 'Store not found');
     const b = await body(request);
-    await env.DB.prepare('UPDATE merchants SET phone = ?, payment_info = ?, is_open = ?, delivery_fee = ? WHERE id = ?')
-      .bind(b.phone !== undefined ? str(b.phone, 40) : cur.phone,
-        b.payment_info !== undefined ? str(b.payment_info, 500) : cur.payment_info,
+    const keep = (k, max) => (b[k] !== undefined ? str(b[k], max) || null : cur[k]);
+    const url = (k) => {
+      const v = keep(k, 500);
+      if (v && !/^https:\/\//i.test(v)) fail(400, 'Photo links must start with https://');
+      return v;
+    };
+    await env.DB.prepare(`UPDATE merchants SET phone = ?, payment_info = ?, is_open = ?, delivery_fee = ?,
+        tagline = ?, hours = ?, cover_url = ?, logo_url = ? WHERE id = ?`)
+      .bind(keep('phone', 40), keep('payment_info', 500),
         b.is_open === undefined ? cur.is_open : (b.is_open ? 1 : 0),
-        b.delivery_fee === undefined ? cur.delivery_fee : money(Math.max(0, Number(b.delivery_fee) || 0)), mid).run();
+        b.delivery_fee === undefined ? cur.delivery_fee : money(Math.max(0, Number(b.delivery_fee) || 0)),
+        keep('tagline', 140), keep('hours', 120), url('cover_url'), url('logo_url'), mid).run();
     return json({ ok: true });
   }
 

@@ -349,7 +349,14 @@ async function renderSettings(view) {
     <div class="grid wide">
       ${editable.map((m) => `<form class="card" data-m="${m.id}"><h3>${esc(m.name)}</h3>
         <label style="font-weight:400"><input type="checkbox" name="is_open" ${m.is_open ? 'checked' : ''} style="width:auto"> Accepting online orders</label>
-        <div class="field" style="margin-top:.5rem"><label>Phone</label><input name="phone" value="${esc(m.phone || '')}"></div>
+        <div class="field" style="margin-top:.5rem"><label>Tagline <span class="muted small">(shown under the store name)</span></label><input name="tagline" maxlength="140" value="${esc(m.tagline || '')}"></div>
+        <div class="field"><label>Opening hours</label><input name="hours" maxlength="120" value="${esc(m.hours || '')}" placeholder="Daily 7:00 AM – 9:00 PM"></div>
+        <div class="two">
+          <div class="field"><label>Cover photo link</label><input name="cover_url" value="${esc(m.cover_url || '')}" placeholder="https://…"></div>
+          <div class="field"><label>Logo link</label><input name="logo_url" value="${esc(m.logo_url || '')}" placeholder="https://…"></div>
+        </div>
+        <div class="field"><label>Phone</label><input name="phone" value="${esc(m.phone || '')}"></div>
+        <a class="small" href="/#/store/${m.id}" target="_blank" rel="noopener">See this store as customers do ↗</a>
         <div class="field"><label>Delivery fee (₱)</label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
         <div class="field"><label>Payment details shown to customers</label><textarea name="payment_info" rows="2" placeholder="GCash 09xx… (Name)">${esc(m.payment_info || '')}</textarea></div>
         <button class="btn" type="submit">Save</button></form>`).join('')}

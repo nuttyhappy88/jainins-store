@@ -128,4 +128,12 @@ r = await cust('GET', '/api/catalog'); assert.ok(!r.products.some((p) => p.id ==
 r = await admin('GET', '/api/staff/summary'); assert.ok(r.summary.sales_today > 0);
 assert.equal((await cust('GET', '/api/staff/orders')).status, 401);
 assert.equal((await cust('GET', '/api/nope')).status, 404);
+
+// store profile fields
+assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { tagline: 'Beachside coffee', hours: 'Daily 7–9', cover_url: 'http://x.test/a.jpg' })).status, 400);
+assert.equal((await cafe2('PUT', '/api/staff/merchants/1', { tagline: 'nope' })).status, 403);
+assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { tagline: 'Beachside coffee', hours: 'Daily 7–9', cover_url: 'https://x.test/a.jpg' })).ok, true);
+r = await cust('GET', '/api/catalog');
+const sj = r.merchants.find((m) => m.id === 2);
+assert.equal(sj.tagline, 'Beachside coffee'); assert.equal(sj.cover_url, 'https://x.test/a.jpg'); assert.equal(sj.delivery_fee, 50);
 console.log('ALL TESTS PASSED');

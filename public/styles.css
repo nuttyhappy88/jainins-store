@@ -154,3 +154,64 @@ tr.click { cursor: pointer; } tr.click:hover { background: #fbf3ec; }
   #print-area .it { display: flex; gap: 1mm; }
   #print-area .it span:last-child { margin-left: auto; }
 }
+
+/* ---------- store directory */
+.section-title { margin: 1.5rem 0 .75rem; }
+.stores { display: grid; gap: .9rem; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
+.store-card {
+  display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; color: inherit; text-decoration: none;
+  transition: transform .15s ease, box-shadow .15s ease;
+}
+.store-card:hover { transform: translateY(-2px); box-shadow: 0 2px 4px rgba(43,29,22,.08), 0 12px 28px rgba(43,29,22,.12); }
+.store-cover { height: 96px; background-size: cover; background-position: center; position: relative; }
+.store-cover .logo-badge { position: absolute; left: 1rem; bottom: -24px; }
+.store-body { padding: 1.9rem 1rem 1rem; display: flex; flex-direction: column; gap: .35rem; flex: 1; }
+.store-body h3 { margin: 0; }
+.store-meta { display: flex; flex-wrap: wrap; gap: .3rem .8rem; color: var(--muted); }
+.logo-badge {
+  width: 52px; height: 52px; border-radius: 14px; background: #fff; display: grid; place-items: center;
+  font-size: 1.6rem; box-shadow: 0 2px 8px rgba(0,0,0,.15); overflow: hidden; flex: none;
+}
+.logo-badge img { width: 100%; height: 100%; object-fit: cover; }
+.logo-badge.big { width: 76px; height: 76px; font-size: 2.3rem; border-radius: 18px; }
+.status { font-size: .8rem; font-weight: 700; margin-top: auto; }
+.status.open { color: var(--ok); }
+.status.closed { color: var(--bad); }
+
+/* ---------- store page */
+.store-banner {
+  display: flex; gap: 1rem; align-items: center; color: #fff; padding: 1.5rem; margin-top: .5rem;
+  border-radius: var(--radius); background-size: cover; background-position: center; min-height: 160px;
+}
+.store-banner h1 { margin: 0; font-size: 1.7rem; }
+.store-banner p { margin: .25rem 0 0; opacity: .95; }
+.banner-meta { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin-top: .6rem; font-size: .9rem; }
+.banner-meta .status { margin: 0; padding: .1rem .55rem; border-radius: 999px; background: rgba(255,255,255,.92); }
+@media (max-width: 600px) { .store-banner { flex-direction: column; align-items: flex-start; } }
+.branch-switch { display: flex; align-items: center; gap: .4rem; margin-left: auto; }
+.notice { background: #fef2f2; border-color: #fecaca; margin-bottom: .75rem; }
+.notice-soft { margin-bottom: .75rem; background: #f3f8f5; border-color: #d3e6da; }
+.menu-bar {
+  position: sticky; top: 58px; z-index: 10; background: var(--bg); padding: .6rem 0 .4rem;
+  display: flex; flex-direction: column; gap: .5rem; border-bottom: 1px solid var(--line); margin-bottom: .5rem;
+}
+.menu-section { padding-top: .75rem; }
+.menu-section h2 { display: flex; align-items: baseline; gap: .4rem; }
+
+/* ---------- product card extras */
+.product { cursor: pointer; transition: box-shadow .15s ease; }
+.product:hover { box-shadow: 0 2px 4px rgba(43,29,22,.08), 0 10px 24px rgba(43,29,22,.12); }
+.product .img { position: relative; }
+.tag {
+  position: absolute; top: .5rem; left: .5rem; background: rgba(43,29,22,.85); color: #fff;
+  font-size: .7rem; font-weight: 700; padding: .15rem .5rem; border-radius: 999px;
+}
+.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ---------- quick view */
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50; display: grid; place-items: center; padding: 1rem; }
+.modal { position: relative; background: var(--bg); border-radius: 18px; width: min(460px, 100%); max-height: 92vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,.3); }
+.modal .img.big { aspect-ratio: 16 / 10; background: linear-gradient(135deg, #f3e3d3, #e9c9b1); display: grid; place-items: center; font-size: 3.5rem; }
+.modal .img.big img { width: 100%; height: 100%; object-fit: cover; }
+.modal-x { position: absolute; top: .6rem; right: .6rem; width: 2.2rem; height: 2.2rem; border-radius: 999px; border: 0; background: rgba(255,255,255,.9); font-size: 1.4rem; cursor: pointer; z-index: 1; }

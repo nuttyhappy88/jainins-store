@@ -23,7 +23,11 @@ CREATE TABLE merchants (
   phone         TEXT,
   payment_info  TEXT,                     -- GCash / bank details shown at checkout
   is_open       INTEGER NOT NULL DEFAULT 1,
-  delivery_fee  REAL NOT NULL DEFAULT 0
+  delivery_fee  REAL NOT NULL DEFAULT 0,
+  tagline       TEXT,
+  hours         TEXT,                     -- free text, e.g. "Daily 7:00 AM – 9:00 PM"
+  cover_url     TEXT,
+  logo_url      TEXT
 );
 
 -- brand_shared = 1 → item shows at every branch of the same brand

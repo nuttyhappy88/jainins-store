@@ -3,8 +3,8 @@ import { $, $$, esc, peso, when, pill, label, api, toast, onSubmit, brandIcon } 
 const state = {
   user: null,
   catalog: { merchants: [], products: [] },
-  storeFilter: 'all',
   search: '',
+  cat: '',
   cart: loadCart(),
 };
 
@@ -44,13 +44,13 @@ function render() {
   const view = $('#view');
   window.scrollTo(0, 0);
   switch (page) {
-    case 'store': state.storeFilter = Number(arg) || 'all'; return renderShop(view);
+    case 'store': return renderStore(view, Number(arg));
     case 'reserve': return renderReserve(view);
     case 'orders': return guard(view, renderOrders);
     case 'messages': return guard(view, (v) => renderMessages(v, arg));
     case 'account': return renderAccount(view);
     case 'checkout': return guard(view, renderCheckout);
-    default: state.storeFilter = 'all'; return renderShop(view);
+    default: return renderHome(view);
   }
 }
 
@@ -63,71 +63,244 @@ function guard(view, fn) {
   return fn(view);
 }
 
-// ---------------------------------------------------------------- shop
-function renderShop(view) {
-  const { merchants, products } = state.catalog;
-  const f = state.storeFilter;
-  const m = f === 'all' ? null : merchant(f);
-  const q = state.search.toLowerCase();
-  const list = products.filter((p) =>
-    (f === 'all' || p.merchant_ids.includes(f)) &&
-    (!q || (p.name + ' ' + (p.category || '') + ' ' + (p.description || '')).toLowerCase().includes(q)));
+// ---------------------------------------------------------------- shop: shared bits
+const THEMES = {
+  cafe: ['#5b2e1f', '#b4573b'],
+  cakes: ['#9d3c64', '#e58fac'],
+  bistro: ['#24493f', '#5f9479'],
+  flowers: ['#8e2c4c', '#e07a95'],
+};
+function themeOf(m) {
+  if (m.kind === 'bistro') return THEMES.bistro;
+  if (m.kind === 'flowers') return THEMES.flowers;
+  return /(cake|pastr)/i.test(m.brand) ? THEMES.cakes : THEMES.cafe;
+}
+const coverStyle = (m) => {
+  const [a, b] = themeOf(m);
+  const grad = `linear-gradient(120deg, ${a}e6, ${b}cc)`;
+  return m.cover_url ? `background-image:${grad},url('${encodeURI(m.cover_url).replace(/'/g, '%27').replace(/"/g, '%22')}')` : `background-image:linear-gradient(120deg, ${a}, ${b})`;
+};
+const logo = (m, cls = '') => `<div class="logo-badge ${cls}">${m.logo_url ? `<img src="${esc(m.logo_url)}" alt="">` : brandIcon(m)}</div>`;
+const sisters = (m) => state.catalog.merchants.filter((x) => x.brand === m.brand);
+const productsAt = (mid) => state.catalog.products.filter((p) => p.merchant_ids.includes(mid));
+const matches = (p, q) => !q || `${p.name} ${p.category || ''} ${p.description || ''}`.toLowerCase().includes(q);
+const openBadge = (m) => m.is_open
+  ? '<span class="status open">● Open for orders</span>'
+  : '<span class="status closed">● Not taking orders</span>';
 
-  view.innerHTML = `
-    <section class="hero">
-      <h1>${m ? esc(m.name) : 'One store for all of Jainin\'s'}</h1>
-      <p>${m ? `${esc(m.location)}${m.is_open ? '' : ' · <b>Not taking orders right now</b>'}` : 'Coffee, cakes, food trays, catering and flowers — one account, one cart, every branch.'}</p>
-    </section>
-    <div class="chips" style="margin-bottom:.75rem">
-      <a class="chip ${f === 'all' ? 'on' : ''}" href="#/">All stores</a>
-      ${merchants.map((x) => `<a class="chip ${f === x.id ? 'on' : ''}" href="#/store/${x.id}">${brandIcon(x)} ${esc(x.name)}</a>`).join('')}
-    </div>
-    ${m && m.kind === 'bistro' ? `<div class="card row between" style="margin-bottom:1rem">
-      <div><b>Planning an event?</b><div class="muted small">Buffet setup ₱450/person · minimum 30 guests · book at least 3 days ahead</div></div>
-      <a class="btn" href="#/reserve">Reserve the venue</a></div>` : ''}
-    <div class="field"><input id="search" type="search" placeholder="Search coffee, cakes, trays, bouquets…" value="${esc(state.search)}"></div>
-    <div class="grid" id="products">
-      ${list.length ? list.map((p) => productCard(p, f)).join('') : '<p class="muted">No items found.</p>'}
-    </div>`;
-
-  $('#search').addEventListener('input', (e) => {
-    state.search = e.target.value;
-    const pos = e.target.selectionStart;
-    renderShop(view);
-    const s = $('#search'); s.focus(); s.setSelectionRange(pos, pos);
-  });
-  $$('[data-add]', view).forEach((btn) => btn.addEventListener('click', () => {
+function bindAddButtons(root) {
+  $$('[data-add]', root).forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
     const pid = Number(btn.dataset.add);
-    const sel = $(`select[data-branch="${pid}"]`, view);
+    const sel = $(`select[data-branch="${pid}"]`, root);
     const mid = Number(sel ? sel.value : btn.dataset.merchant);
     const mm = merchant(mid);
     if (!mm.is_open) return toast(`${mm.name} is not taking orders right now`, true);
     addToCart(pid, mid);
   }));
+  $$('[data-branch]', root).forEach((s) => s.addEventListener('click', (e) => e.stopPropagation()));
+  $$('[data-view]', root).forEach((card) => card.addEventListener('click', () => {
+    const sel = $(`select[data-branch="${card.dataset.view}"]`, root);
+    openProduct(Number(card.dataset.view), Number(sel ? sel.value : card.dataset.merchant) || null);
+  }));
 }
 
-function productCard(p, filter) {
+// storeId set → card is inside that store's page
+function productCard(p, storeId) {
   const sellers = p.merchant_ids.map(merchant).filter(Boolean);
-  const fixed = filter !== 'all' ? filter : (sellers.length === 1 ? sellers[0].id : null);
-  const pick = fixed ? '' : `<select data-branch="${p.id}" aria-label="Branch">
-      ${sellers.map((s) => `<option value="${s.id}">${esc(s.location)} branch</option>`).join('')}</select>`;
+  const fixed = storeId || (sellers.length === 1 ? sellers[0].id : null);
   const seller = merchant(fixed || sellers[0].id);
-  return `<article class="card product">
-    <div class="img">${p.image_url ? `<img src="${esc(p.image_url)}" alt="" loading="lazy">` : brandIcon(seller)}</div>
+  const onlyHere = storeId && !p.brand_shared && sisters(seller).length > 1;
+  const pick = fixed ? '' : `<select data-branch="${p.id}" aria-label="Choose branch">
+      ${sellers.map((s) => `<option value="${s.id}">${esc(s.location)} branch</option>`).join('')}</select>`;
+  return `<article class="card product" data-view="${p.id}" data-merchant="${fixed || ''}" tabindex="0">
+    <div class="img">${p.image_url ? `<img src="${esc(p.image_url)}" alt="" loading="lazy">` : brandIcon(seller)}
+      ${onlyHere ? '<span class="tag">Only at this branch</span>' : ''}</div>
     <div class="body">
-      <div class="muted small">${esc(fixed ? seller.name : seller.brand)}${p.category ? ' · ' + esc(p.category) : ''}</div>
+      ${storeId ? '' : `<div class="muted small">${esc(fixed ? seller.name : seller.brand)}</div>`}
       <h3>${esc(p.name)}</h3>
-      ${p.description ? `<div class="muted small">${esc(p.description)}</div>` : ''}
+      ${p.description ? `<div class="muted small clamp">${esc(p.description)}</div>` : ''}
       ${pick}
       <div class="row between"><span class="price">${peso(p.price)}</span>
-        <button class="btn small" data-add="${p.id}" data-merchant="${fixed || ''}">Add</button></div>
+        <button class="btn small" data-add="${p.id}" data-merchant="${fixed || ''}" ${seller.is_open || !fixed ? '' : 'disabled'}>Add</button></div>
     </div></article>`;
 }
 
+// ---------------------------------------------------------------- home: store directory + everything
+function renderHome(view) {
+  const { merchants, products } = state.catalog;
+  const brands = [...new Set(merchants.map((m) => m.brand))];
+  const cats = [...new Set(products.map((p) => p.category).filter(Boolean))].sort();
+  view.innerHTML = `
+    <section class="hero">
+      <h1>One store for all of Jainin's</h1>
+      <p>Coffee, cakes, food trays, catering and flowers — one account, one cart, every branch.</p>
+    </section>
+    <h2 class="section-title">Our stores</h2>
+    <div class="stores">
+      ${brands.map((b) => merchants.filter((m) => m.brand === b).map((m) => `
+        <a class="store-card" href="#/store/${m.id}">
+          <div class="store-cover" style="${coverStyle(m)}">${logo(m)}</div>
+          <div class="store-body">
+            <h3>${esc(m.name)}</h3>
+            <div class="muted small">${esc(m.tagline || m.brand)}</div>
+            <div class="store-meta small">
+              <span>📍 ${esc(m.location)}</span>
+              <span>🛍️ ${productsAt(m.id).length} items</span>
+              ${m.delivery_fee ? `<span>🛵 ${peso(m.delivery_fee)}</span>` : '<span>🛵 Free delivery</span>'}
+            </div>
+            ${openBadge(m)}
+          </div>
+        </a>`).join('')).join('')}
+    </div>
+    <h2 class="section-title">Browse everything</h2>
+    <div class="field"><input id="search" type="search" placeholder="Search coffee, cakes, trays, bouquets…" value="${esc(state.search)}"></div>
+    <div class="chips" id="cats" style="margin-bottom:.75rem">
+      <button class="chip ${!state.cat ? 'on' : ''}" data-cat="">All</button>
+      ${cats.map((c) => `<button class="chip ${state.cat === c ? 'on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}
+    </div>
+    <div class="grid" id="products"></div>`;
+
+  const draw = () => {
+    const q = state.search.toLowerCase();
+    const list = products.filter((p) => matches(p, q) && (!state.cat || p.category === state.cat));
+    const box = $('#products');
+    box.innerHTML = list.length ? list.map((p) => productCard(p, null)).join('') : '<p class="muted">No items found.</p>';
+    bindAddButtons(box);
+  };
+  $('#search').addEventListener('input', (e) => { state.search = e.target.value; draw(); });
+  $$('[data-cat]', view).forEach((c) => c.addEventListener('click', () => {
+    state.cat = c.dataset.cat;
+    $$('[data-cat]', view).forEach((x) => x.classList.toggle('on', x === c));
+    draw();
+  }));
+  draw();
+}
+
+// ---------------------------------------------------------------- one store's page
+function renderStore(view, id) {
+  const m = merchant(id);
+  if (!m) { view.innerHTML = '<div class="card">Store not found. <a href="#/">See all stores</a></div>'; return; }
+  const items = productsAt(m.id);
+  const cats = [...new Set(items.map((p) => p.category || 'Other'))];
+  const sis = sisters(m);
+  let q = '';
+
+  view.innerHTML = `
+    <a href="#/" class="small">← All stores</a>
+    <section class="store-banner" style="${coverStyle(m)}">
+      ${logo(m, 'big')}
+      <div>
+        <h1>${esc(m.name)}</h1>
+        ${m.tagline ? `<p>${esc(m.tagline)}</p>` : ''}
+        <div class="banner-meta">
+          <span>📍 ${esc(m.location)}</span>
+          ${m.hours ? `<span>🕒 ${esc(m.hours)}</span>` : ''}
+          <span>🛵 ${m.delivery_fee ? 'Delivery ' + peso(m.delivery_fee) : 'Free delivery'}</span>
+          ${openBadge(m)}
+        </div>
+      </div>
+    </section>
+    <div class="row" style="margin:.75rem 0">
+      <a class="btn" href="#/messages/${m.id}">💬 Message store</a>
+      ${m.phone ? `<a class="btn ghost" href="tel:${esc(m.phone.replace(/[^\d+]/g, ''))}">📞 ${esc(m.phone)}</a>` : ''}
+      ${m.kind === 'bistro' ? '<a class="btn ghost" href="#/reserve">📅 Reserve the venue</a>' : ''}
+      ${sis.length > 1 ? `<div class="branch-switch"><span class="muted small">Branch:</span>
+        ${sis.map((s) => `<a class="chip ${s.id === m.id ? 'on' : ''}" href="#/store/${s.id}">${esc(s.location)}</a>`).join('')}</div>` : ''}
+    </div>
+    ${m.is_open ? '' : `<div class="card notice">This store isn't taking online orders right now. You can still browse the menu or send them a message.</div>`}
+    ${m.kind === 'bistro' ? `<div class="card row between notice-soft">
+      <div><b>Planning an event?</b><div class="muted small">Buffet setup ₱450/person · minimum 30 guests · book at least 3 days ahead</div></div>
+      <a class="btn" href="#/reserve">Reserve</a></div>` : ''}
+    <div class="menu-bar">
+      <input id="store-search" type="search" placeholder="Search ${esc(m.name)}…">
+      <div class="chips" id="cat-nav">${cats.map((c, i) => `<a class="chip ${i === 0 ? 'on' : ''}" href="#cat-${i}" data-jump="${i}">${esc(c)}</a>`).join('')}</div>
+    </div>
+    <div id="menu"></div>`;
+
+  const draw = () => {
+    const lq = q.toLowerCase();
+    const html = cats.map((c, i) => {
+      const list = items.filter((p) => (p.category || 'Other') === c && matches(p, lq));
+      if (!list.length) return '';
+      return `<section class="menu-section" id="cat-${i}" data-sec="${i}">
+        <h2>${esc(c)} <span class="muted small">${list.length}</span></h2>
+        <div class="grid">${list.map((p) => productCard(p, m.id)).join('')}</div></section>`;
+    }).join('');
+    $('#menu').innerHTML = html || `<p class="muted">${items.length ? 'No items match your search.' : 'This store has no items online yet.'}</p>`;
+    bindAddButtons($('#menu'));
+  };
+  draw();
+  $('#store-search').addEventListener('input', (e) => { q = e.target.value; draw(); });
+
+  // category chips jump to sections without touching the #/ route
+  $$('[data-jump]', view).forEach((a) => a.addEventListener('click', (e) => {
+    e.preventDefault();
+    const sec = $(`#cat-${a.dataset.jump}`);
+    if (sec) window.scrollTo({ top: sec.getBoundingClientRect().top + window.scrollY - 130, behavior: 'smooth' });
+  }));
+  // highlight the category currently on screen
+  if ('IntersectionObserver' in window) {
+    const io = new IntersectionObserver((entries) => {
+      for (const en of entries) if (en.isIntersecting) {
+        $$('[data-jump]', view).forEach((a) => a.classList.toggle('on', a.dataset.jump === en.target.dataset.sec));
+      }
+    }, { rootMargin: '-140px 0px -60% 0px' });
+    $$('.menu-section', view).forEach((s) => io.observe(s));
+  }
+}
+
+// ---------------------------------------------------------------- product quick view
+function openProduct(pid, mid) {
+  const p = product(pid);
+  if (!p) return;
+  const sellers = p.merchant_ids.map(merchant).filter(Boolean);
+  let chosen = mid || sellers[0].id;
+  let qty = 1;
+  const bg = document.createElement('div');
+  bg.className = 'modal-bg';
+  bg.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(p.name)}">
+    <button class="modal-x" aria-label="Close">×</button>
+    <div class="img big">${p.image_url ? `<img src="${esc(p.image_url)}" alt="">` : brandIcon(merchant(chosen))}</div>
+    <div class="stack" style="padding:1rem">
+      <div class="muted small">${p.category ? esc(p.category) : ''}</div>
+      <h2>${esc(p.name)}</h2>
+      ${p.description ? `<p style="margin:0">${esc(p.description)}</p>` : ''}
+      <div class="field"><label>From</label>
+        ${sellers.length > 1 ? `<select id="pv-branch">${sellers.map((s) => `<option value="${s.id}" ${s.id === chosen ? 'selected' : ''}>${esc(s.name)}${s.is_open ? '' : ' (closed)'}</option>`).join('')}</select>`
+          : `<div>${esc(sellers[0].name)}</div>`}</div>
+      <div class="row between">
+        <div class="qty"><button id="pv-dec" aria-label="Less">−</button><span id="pv-q">1</span><button id="pv-inc" aria-label="More">+</button></div>
+        <button class="btn" id="pv-add">Add · <span id="pv-total">${peso(p.price)}</span></button>
+      </div>
+      <a class="small" href="#/store/${chosen}" id="pv-store">Visit store →</a>
+    </div></div>`;
+  document.body.append(bg);
+  document.body.style.overflow = 'hidden';
+  const close = () => { bg.remove(); document.body.style.overflow = ''; document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
+  $('.modal-x', bg).onclick = close;
+  $('#pv-store', bg).onclick = close;
+  const upd = () => { $('#pv-q', bg).textContent = qty; $('#pv-total', bg).textContent = peso(p.price * qty); };
+  $('#pv-dec', bg).onclick = () => { qty = Math.max(1, qty - 1); upd(); };
+  $('#pv-inc', bg).onclick = () => { qty += 1; upd(); };
+  const br = $('#pv-branch', bg);
+  if (br) br.onchange = () => { chosen = Number(br.value); $('#pv-store', bg).href = `#/store/${chosen}`; };
+  $('#pv-add', bg).onclick = () => {
+    const mm = merchant(chosen);
+    if (!mm.is_open) return toast(`${mm.name} is not taking orders right now`, true);
+    addToCart(p.id, chosen, qty);
+    close();
+  };
+  $('.modal-x', bg).focus();
+}
+
 // ---------------------------------------------------------------- cart
-function addToCart(pid, mid) {
+function addToCart(pid, mid, qty = 1) {
   const line = state.cart.find((l) => l.product_id === pid && l.merchant_id === mid);
-  if (line) line.qty += 1; else state.cart.push({ product_id: pid, merchant_id: mid, qty: 1 });
+  if (line) line.qty += qty; else state.cart.push({ product_id: pid, merchant_id: mid, qty });
   saveCart();
   toast(`Added ${product(pid).name}`);
 }

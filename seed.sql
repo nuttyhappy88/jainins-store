@@ -28,3 +28,7 @@ INSERT INTO products (merchant_id, brand_shared, name, category, price, descript
  (6, 0, 'Dozen Red Roses Bouquet', 'Bouquets', 1200, NULL),
  (6, 0, 'Sunflower Trio',          'Bouquets', 750,  NULL),
  (6, 0, 'Funeral Standee',         'Arrangements', 2500, 'Order 1 day ahead');
+UPDATE merchants SET tagline = 'Coffee, comfort food and island sunsets', hours = 'Daily 7:00 AM – 9:00 PM' WHERE slug IN ('cafe-siquijor', 'cafe-sanjuan');
+UPDATE merchants SET tagline = 'Freshly baked cakes, breads and pastries', hours = 'Daily 6:00 AM – 8:00 PM' WHERE slug IN ('cakes-pangi', 'cakes-larena');
+UPDATE merchants SET tagline = 'Food trays, catering and events', hours = 'Daily 10:00 AM – 9:00 PM' WHERE slug = 'bistro';
+UPDATE merchants SET tagline = 'Bouquets and arrangements for every occasion', hours = 'Mon–Sat 8:00 AM – 6:00 PM' WHERE slug = 'belle-bloom';
