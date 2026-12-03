@@ -580,7 +580,7 @@ async function route(request, env, url) {
     const keep = (k, max) => (b[k] !== undefined ? str(b[k], max) || null : cur[k]);
     const url = (k) => {
       const v = keep(k, 500);
-      if (v && !/^https:\/\//i.test(v)) fail(400, 'Photo links must start with https://');
+      if (v && !/^(https:\/\/|\/(?!\/))/i.test(v)) fail(400, 'Photo links must start with https:// (or / for images hosted on this site)');
       return v;
     };
     await env.DB.prepare(`UPDATE merchants SET phone = ?, payment_info = ?, is_open = ?, delivery_fee = ?,

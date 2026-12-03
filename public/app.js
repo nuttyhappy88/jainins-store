@@ -93,7 +93,13 @@ const sisters = (m) => state.catalog.merchants.filter((x) => x.brand === m.brand
 const productsAt = (mid) => state.catalog.products.filter((p) => p.merchant_ids.includes(mid));
 const matches = (p, q) => !q || `${p.name} ${p.category || ''} ${p.description || ''}`.toLowerCase().includes(q);
 const cssUrl = (u) => `url('${encodeURI(u).replace(/'/g, '%27').replace(/"/g, '%22')}')`;
-const logo = (m, cls = '') => `<div class="logo-badge ${cls}">${m.logo_url ? `<img src="${esc(m.logo_url)}" alt="">` : brandIcon(m, cls ? 38 : 28)}</div>`;
+const logo = (m, cls = '') => (m.logo_url
+  ? `<div class="logo-badge img ${cls}"><img src="${esc(m.logo_url)}" alt="${esc(m.brand)} logo"></div>`
+  : `<div class="logo-badge ${cls}">${brandIcon(m, cls ? 38 : 28)}</div>`);
+// small round mark used in cart, checkout and messages
+const mark = (m, size = 32) => (m?.logo_url
+  ? `<img class="mark" src="${esc(m.logo_url)}" alt="" width="${size}" height="${size}">`
+  : `<span class="logo-badge" style="width:${size}px;height:${size}px;border-radius:${Math.round(size / 3)}px;box-shadow:none;background:var(--accent-soft)">${brandIcon(m, Math.round(size * .55))}</span>`);
 const openPill = (m) => (m.is_open ? '<span class="pill ok">Open for orders</span>' : '<span class="pill wait">Not taking orders</span>');
 const deliveryText = (m) => (m.delivery_fee ? `Delivery ${peso(m.delivery_fee)}` : 'Free delivery');
 
@@ -303,7 +309,7 @@ function openBranchPicker(m) {
     <div class="sheet-head"><h2>Choose a branch</h2><button class="close-btn" data-close aria-label="Close">${icon('x', 20)}</button></div>
     <div class="sheet-body"><div class="branch-list">
       ${sisters(m).map((s) => `<a class="branch-item ${s.id === m.id ? 'on' : ''}" href="#/store/${s.id}">
-        <span class="logo-badge" style="width:44px;height:44px;border-radius:14px">${brandIcon(s, 24)}</span>
+        ${mark(s, 44)}
         <span class="grow"><b>${esc(s.location)}</b><span class="meta">${s.hours ? `<span>${icon('clock', 14)}${esc(s.hours)}</span>` : ''}<span>${icon('bike', 14)}${deliveryText(s)}</span></span></span>
         ${openPill(s)}</a>`).join('')}
     </div></div>`, { theme: themeOf(m) });
@@ -384,7 +390,7 @@ function openCart() {
       <div class="sheet-body">
         ${groups.length ? groups.map((g) => `
           <div class="card cart-group" data-theme="${themeOf(g.m)}">
-            <h3><span class="logo-badge" style="width:32px;height:32px;border-radius:10px;box-shadow:none;background:var(--accent-soft)">${brandIcon(g.m, 18)}</span>${esc(g.m.name)}</h3>
+            <h3>${mark(g.m)}${esc(g.m.name)}</h3>
             ${g.lines.map((l) => `<div class="line">
               <div><div class="name">${esc(l.p.name)}</div><div class="muted small">${peso(l.p.price)}</div></div>
               <div class="stepper"><button data-dec="${l.product_id}:${l.merchant_id}" aria-label="One less">${icon('minus', 16)}</button><span>${l.qty}</span><button class="plus" data-inc="${l.product_id}:${l.merchant_id}" aria-label="One more">${icon('plus', 16)}</button></div>
@@ -440,7 +446,7 @@ function renderCheckout(view) {
       </form>
       <div class="stack">
         ${groups.map((g) => `<div class="card stack" data-theme="${themeOf(g.m)}">
-          <h3 class="row" style="gap:var(--space-2)"><span class="logo-badge" style="width:32px;height:32px;border-radius:10px;box-shadow:none;background:var(--accent-soft)">${brandIcon(g.m, 18)}</span>${esc(g.m.name)}</h3>
+          <h3 class="row" style="gap:var(--space-2)">${mark(g.m)}${esc(g.m.name)}</h3>
           <div>${g.lines.map((l) => `<div class="row between small"><span>${l.qty} × ${esc(l.p.name)}</span><span>${peso(l.p.price * l.qty)}</span></div>`).join('')}</div>
           <div class="row between small muted fee"><span>Delivery fee</span><span>${peso(g.m.delivery_fee)}</span></div>
           ${g.m.payment_info ? `<div class="panel small pay-to">${icon('wallet', 16)} Pay to: ${esc(g.m.payment_info)}</div>` : ''}
@@ -554,7 +560,7 @@ async function renderMessages(view, key) {
     </div>
     <div class="card stack">
       <div class="row" style="gap:var(--space-3)">
-        <span class="logo-badge" style="width:44px;height:44px;border-radius:14px">${m ? brandIcon(m, 24) : icon('users', 24)}</span>
+        ${m ? mark(m, 44) : `<span class="logo-badge" style="width:44px;height:44px;border-radius:14px">${icon('users', 24)}</span>`}
         <div><b>${m ? esc(m.name) : 'Shop assistant'}</b><div class="muted small">${m ? 'Messages go straight to this shop.' : 'Not sure which shop? We’ll pass your message to the right branch.'}</div></div>
       </div>
       <div class="chat" id="chat" aria-live="polite"><p class="muted">Loading…</p></div>

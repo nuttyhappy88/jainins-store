@@ -527,3 +527,10 @@ details > summary { cursor: pointer; }
   #print-area .it span:last-child { margin-left: auto; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* merchant logos (round badges like Jainin's Cafe) */
+.logo-badge.img { border-radius: 50%; background: transparent; }
+.logo-badge.img img { object-fit: contain; }
+.mark { flex: none; width: auto; border-radius: 50%; object-fit: contain; vertical-align: middle; }
+.store-cover .logo-badge.img { width: 68px; height: 68px; bottom: -30px; }
+.store-cover:has(.logo-badge.img) + .store-body { padding-top: 40px; }

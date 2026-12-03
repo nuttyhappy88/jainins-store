@@ -136,4 +136,6 @@ assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { tagline: 'Beachside
 r = await cust('GET', '/api/catalog');
 const sj = r.merchants.find((m) => m.id === 2);
 assert.equal(sj.tagline, 'Beachside coffee'); assert.equal(sj.cover_url, 'https://x.test/a.jpg'); assert.equal(sj.delivery_fee, 50);
+assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { logo_url: '//evil.test/x.png' })).status, 400);
+assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { logo_url: '/brand/jainins-cafe-256.png' })).ok, true);
 console.log('ALL TESTS PASSED');
