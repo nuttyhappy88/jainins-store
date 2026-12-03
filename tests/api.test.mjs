@@ -5,10 +5,14 @@ import worker from '../src/worker.js';
 
 const root = new URL('../', import.meta.url);
 const DB = makeD1(readFileSync(new URL('schema.sql', root), 'utf8'), readFileSync(new URL('seed.sql', root), 'utf8'));
-const env = { DB, SETUP_KEY: 'test-key' };
+const kv = new Map();
+const MEDIA_KV = { put: async (k, v, o) => kv.set(k, { v: new Uint8Array(v), m: o?.metadata }), getWithMetadata: async (k) => { const e = kv.get(k); return e ? { value: new Blob([e.v]).stream(), metadata: e.m } : { value: null, metadata: null }; } };
+const env = { DB, SETUP_KEY: 'test-key', MEDIA_KV };
 
+let lastJar = null;
+const jars = [];
 function client() {
-  const jar = {};
+  const jar = {}; jars.push(jar);
   return async (method, path, body) => {
     const headers = { 'content-type': 'application/json' };
     const c = Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
@@ -23,11 +27,12 @@ function client() {
 
 const cust = client(), admin = client(), cafe2 = client(), bistroStaff = client(), asst = client(), cust2 = client();
 let r;
+const adminCookie = () => Object.entries(jars[1]).map(([k, v]) => `${k}=${v}`).join('; ');
 
 r = await cust('GET', '/api/catalog');
-assert.equal(r.merchants.length, 6);
+assert.equal(r.merchants.length, 7);
 const americano = r.products.find((p) => p.name === 'Iced Americano');
-assert.deepEqual(americano.merchant_ids, [1, 2], 'shared cafe item at both branches');
+assert.deepEqual(americano.merchant_ids, [1, 2, 7], 'shared cafe item at every cafe branch');
 const special = r.products.find((p) => p.name === 'San Juan Beach Cooler');
 assert.deepEqual(special.merchant_ids, [2]);
 const roses = r.products.find((p) => p.name.startsWith('Dozen Red'));
@@ -144,7 +149,7 @@ r = await cust('GET', '/api/catalog');
 const sc = r.products.filter((p) => p.category === 'Specialty Cakes');
 assert.equal(sc.length, 17);
 assert.ok(sc.every((p) => p.image_url && p.image_url.startsWith('/menu/')));
-assert.deepEqual(sc[0].merchant_ids, [1, 2, 3, 4, 5]);
+assert.deepEqual(sc[0].merchant_ids, [1, 2, 3, 4, 5, 7]);
 assert.ok(!r.products.some((p) => p.name === 'Chocolate Moist Cake (8")'), 'sample cake hidden');
 const ube = sc.find((p) => p.name === 'Ube Cake');
 assert.equal(ube.price, 700);
@@ -185,10 +190,10 @@ assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: pansit
 assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id], state: 'available' })).changed, 0, 'shop cannot add items it does not sell');
 assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id, latte.id], state: 'available' })).changed, 2);
 r = await cust('GET', '/api/catalog');
-assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [2, 5]);
+assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [1, 2, 5, 7]);
 assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'paused' })).changed, 1);
 r = await cust('GET', '/api/catalog');
-assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [5], 'paused hidden from customers');
+assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [1, 5, 7], 'paused hidden from customers');
 assert.deepEqual((await cafe2('GET', '/api/staff/products')).products.find((p) => p.id === latte.id).paused_ids, [2]);
 assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 5, product_ids: [latte.id], state: 'paused' })).status, 403, 'not their shop');
 assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'not_sold' })).status, 403);
@@ -196,12 +201,58 @@ await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, produc
 assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id], state: 'not_sold' })).changed, 1);
 r = await cust('GET', '/api/catalog');
 assert.deepEqual(r.products.find((p) => p.id === pansit.id).merchant_ids, [5]);
-assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [2, 5]);
+assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [1, 2, 5, 7]);
 // cakes: stop selling at Pangi (own brand) hides it there only
 const cake = r.products.find((p) => p.name === 'Carrot Cake');
 await admin('POST', '/api/staff/products/availability', { merchant_id: 4, product_ids: [cake.id], state: 'not_sold' });
-assert.deepEqual((await cust('GET', '/api/catalog')).products.find((p) => p.id === cake.id).merchant_ids, [1, 2, 3, 5]);
+assert.deepEqual((await cust('GET', '/api/catalog')).products.find((p) => p.id === cake.id).merchant_ids, [1, 2, 3, 5, 7]);
 // options editing validated
 assert.equal((await admin('PUT', `/api/staff/products/${pansit.id}`, { options: [{ name: '', choices: [] }] })).status, 400);
 assert.equal((await admin('PUT', `/api/staff/products/${pansit.id}`, { options: [{ name: 'Choice', type: 'one', choices: [{ label: 'Plain', add: 0 }, { label: 'Seafood', add: 120 }] }] })).ok, true);
+
+// opening hours, scheduled orders, item schedules, delivery areas, Maya, reports, uploads
+const allDay = Object.fromEntries([0,1,2,3,4,5,6].map((d) => [d, ['00:00', '23:59']]));
+const closedNow = (() => { const t = new Date(Date.now() + 8 * 3600e3); const hm = t.toISOString().slice(11, 16); const day = t.getUTCDay();
+  const h = Object.fromEntries([0,1,2,3,4,5,6].map((d) => [d, null])); h[(day + 1) % 7] = ['08:00', '20:00']; return { h, day }; })();
+assert.equal((await admin('PUT', '/api/staff/merchants/1', { hours_week: closedNow.h })).ok, true);
+r = await cust('GET', '/api/catalog');
+const m1 = r.merchants.find((m) => m.id === 1);
+assert.equal(m1.open_now, false); assert.ok(m1.next_open.startsWith('Opens tomorrow'), m1.next_open);
+r = await cust('POST', '/api/checkout', { items: [{ product_id: americano.id, merchant_id: 1, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch' });
+assert.equal(r.status, 400); assert.match(r.error, /closed right now/);
+const tomorrow = new Date(Date.now() + 8 * 3600e3 + 86400e3).toISOString().slice(0, 10);
+r = await cust('POST', '/api/checkout', { items: [{ product_id: americano.id, merchant_id: 1, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch', schedule_at: `${tomorrow}T10:00` });
+assert.equal(r.ok, true, JSON.stringify(r));
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: americano.id, merchant_id: 1, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch', schedule_at: `${tomorrow}T21:00` })).status, 400);
+assert.equal((await admin('PUT', '/api/staff/merchants/1', { hours_week: { 0: ['25:00', '10:00'] } })).status, 400);
+await admin('PUT', '/api/staff/merchants/1', { hours_week: null });
+assert.equal((await cust('GET', '/api/catalog')).merchants.find((m) => m.id === 1).open_now, true);
+// lechon: weekends from 11
+const lechon = (await cust('GET', '/api/catalog')).products.find((p) => p.name === 'Lechon Belly');
+assert.equal(lechon.schedule_text, 'Available weekends from 11:00 AM');
+const nextDay = (dow) => { for (let i = 1; i < 9; i++) { const d = new Date(Date.now() + 8 * 3600e3 + i * 86400e3); if (d.getUTCDay() === dow) return d.toISOString().slice(0, 10); } };
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: lechon.id, merchant_id: 5, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch', schedule_at: `${nextDay(3)}T12:00` })).status, 400, 'not on a Wednesday');
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: lechon.id, merchant_id: 5, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch', schedule_at: `${nextDay(6)}T10:30` })).status, 400, 'not before 11');
+r = await cust('POST', '/api/checkout', { items: [{ product_id: lechon.id, merchant_id: 5, qty: 1, opts: { 0: 2 } }], fulfillment: 'pickup', payment_method: 'pay_at_branch', schedule_at: `${nextDay(6)}T12:00` });
+assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.orders[0].total, 475);
+// delivery areas
+assert.equal((await admin('PUT', '/api/staff/merchants/5', { delivery_zones: [{ area: 'Poblacion', fee: 40 }, { area: 'Larena', fee: 120 }] })).ok, true);
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: pansit.id, merchant_id: 5, qty: 1 }], fulfillment: 'delivery', address: 'x', delivery_area: 'Lazi', payment_method: 'cod' })).status, 400);
+r = await cust('POST', '/api/checkout', { items: [{ product_id: pansit.id, merchant_id: 5, qty: 1 }], fulfillment: 'delivery', address: 'x', delivery_area: 'Larena', payment_method: 'maya', payment_ref: 'MY1' });
+assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.orders[0].total, 250 + 120);
+const mo = (await admin('GET', `/api/staff/orders/${r.orders[0].id}`)).order;
+assert.equal(mo.payment_channel, 'Maya'); assert.equal(mo.payment_status, 'pending_verification'); assert.equal(mo.delivery_area, 'Larena');
+// reports
+r = await admin('GET', '/api/staff/reports');
+assert.ok(r.totals.orders > 3 && r.totals.sales > 0); assert.ok(r.top_items.length); assert.ok(r.top_options.some((o) => o.option === 'Pork'));
+assert.ok(r.by_payment.some((x) => x.method === 'Maya'));
+const cr = await cafe2('GET', '/api/staff/reports'); assert.ok(cr.by_shop.every((x) => x.shop.includes('San Juan')));
+assert.ok((await admin('GET', '/api/staff/latest')).latest_id > 0);
+// uploads (KV)
+const fd = new FormData(); fd.append('file', new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }), 'a.png');
+const up = await worker.fetch(new Request('https://x.test/api/staff/upload', { method: 'POST', body: fd, headers: { cookie: adminCookie() } }), env);
+const upj = await up.json(); assert.equal(up.status, 200, JSON.stringify(upj));
+const got = await worker.fetch(new Request('https://x.test' + upj.url), env);
+assert.equal(got.status, 200); assert.equal(got.headers.get('content-type'), 'image/png');
+assert.equal((await worker.fetch(new Request('https://x.test/media/../secret'), env)).status, 404);
 console.log('ALL TESTS PASSED');

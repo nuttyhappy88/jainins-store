@@ -3,6 +3,88 @@ import { $, $$, esc, peso, when, pill, label, api, toast, onSubmit, printCheckli
 const S = { me: null, merchants: [], orderFilter: 'open', merchantFilter: '', q: '' };
 const isAdmin = () => S.me?.role === 'admin';
 const merchantName = (id) => S.merchants.find((m) => m.id === id)?.name || '—';
+// Shrinks a photo in the browser (max 1200px, WebP) and uploads it; returns the photo's link
+async function uploadPhoto(file) {
+  if (!file) return null;
+  const bmp = await createImageBitmap(file).catch(() => { throw new Error('That file is not a photo'); });
+  const scale = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  const blob = await new Promise((res) => c.toBlob(res, 'image/webp', 0.82));
+  const fd = new FormData(); fd.append('file', blob, 'photo.webp');
+  const r = await fetch('/api/staff/upload', { method: 'POST', body: fd, credentials: 'same-origin' });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Upload failed');
+  return j.url;
+}
+// an <input> for a photo link plus an Upload button that fills it
+const photoField = (name, label, value) => `<div><label>${label}</label><div class="row" style="flex-wrap:nowrap">
+  ${value ? `<img src="${esc(value)}" alt="" data-prev="${name}" width="44" height="44" style="object-fit:cover;border-radius:10px;flex:none">` : `<img alt="" data-prev="${name}" width="44" height="44" style="display:none;object-fit:cover;border-radius:10px;flex:none">`}
+  <input name="${name}" value="${esc(value || '')}" placeholder="Upload or paste a link">
+  <label class="btn ghost small" style="margin:0;flex:none">Upload<input type="file" accept="image/*" data-up="${name}" hidden></label></div></div>`;
+function bindUploads(root) {
+  $$('[data-up]', root).forEach((inp) => inp.addEventListener('change', async () => {
+    const field = $(`input[name="${inp.dataset.up}"]`, root);
+    try {
+      toast('Uploading photo…');
+      const url = await uploadPhoto(inp.files[0]);
+      field.value = url;
+      const prev = $(`[data-prev="${inp.dataset.up}"]`, root); if (prev) { prev.src = url; prev.style.display = ''; }
+      toast('Photo uploaded. Save to keep it.');
+    } catch (e) { toast(e.message, true); }
+    inp.value = '';
+  }));
+}
+
+// ---------------------------------------------------------------- new-order alerts (sound + notification while this page is open)
+const Alerts = {
+  last: null, ctx: null, timer: null,
+  on: () => localStorage.getItem('jn_alerts') === '1',
+  async enable() {
+    try { this.ctx = this.ctx || new (window.AudioContext || window.webkitAudioContext)(); await this.ctx.resume(); } catch { /* no audio */ }
+    if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+    localStorage.setItem('jn_alerts', '1'); this.chime(); paintAlertBtn();
+    toast('Order alerts are on for this device. Keep this page open.');
+  },
+  disable() { localStorage.setItem('jn_alerts', '0'); paintAlertBtn(); },
+  chime() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    [880, 1175, 1568].forEach((f, i) => {
+      const o = this.ctx.createOscillator(); const g = this.ctx.createGain();
+      o.frequency.value = f; o.type = 'sine'; o.connect(g); g.connect(this.ctx.destination);
+      g.gain.setValueAtTime(0.0001, t + i * 0.18); g.gain.exponentialRampToValueAtTime(0.3, t + i * 0.18 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.18 + 0.5);
+      o.start(t + i * 0.18); o.stop(t + i * 0.18 + 0.55);
+    });
+  },
+  async poll() {
+    try {
+      const r = await api('/api/staff/latest');
+      document.title = r.pending ? `(${r.pending}) Jainin's — Staff` : "Jainin's — Staff";
+      const badge = $('#pending-badge'); if (badge) { badge.textContent = r.pending; badge.classList.toggle('hidden', !r.pending); }
+      if (this.last !== null && r.latest_id > this.last) {
+        toast('New order received');
+        if (this.on()) {
+          this.chime();
+          if ('Notification' in window && Notification.permission === 'granted') {
+            const n = new Notification("New Jainin's order", { body: `${r.pending} order${r.pending === 1 ? '' : 's'} waiting to be confirmed`, tag: 'jn-order' });
+            n.onclick = () => { window.focus(); location.hash = '#/'; };
+          }
+        }
+        if ((location.hash || '#/') === '#/' || location.hash === '#') render();
+      }
+      this.last = r.latest_id;
+    } catch { /* offline */ }
+  },
+  start() { this.poll(); this.timer = setInterval(() => this.poll(), 20000); },
+};
+function paintAlertBtn() {
+  const b = $('#alerts-btn'); if (!b) return;
+  b.textContent = Alerts.on() ? 'Alerts on' : 'Turn on alerts';
+  b.classList.toggle('active', Alerts.on());
+}
+
 const NEXT = { pending: 'confirmed', confirmed: 'preparing', preparing: 'dispatched', dispatched: 'delivered', delivered: 'completed' };
 
 async function boot() {
@@ -17,6 +99,13 @@ async function boot() {
   if (S.me.must_change) toast('Please change your temporary password in Settings.');
   render();
   pollUnread(); setInterval(pollUnread, 30000);
+  if (S.me.role !== 'assistant') {
+    const b = document.createElement('button'); b.id = 'alerts-btn'; b.type = 'button';
+    b.onclick = () => (Alerts.on() && Alerts.ctx ? Alerts.disable() : Alerts.enable());
+    $('#staff-nav').prepend(b); paintAlertBtn();
+    if (Alerts.on()) document.addEventListener('click', () => { if (!Alerts.ctx) { try { Alerts.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { /* */ } } }, { once: true });
+    Alerts.start();
+  }
 }
 
 async function pollUnread() {
@@ -35,7 +124,7 @@ function render() {
     '': () => (S.me.role === 'assistant' ? renderInbox(view) : renderOrders(view)),
     order: () => renderOrder(view, a), new: () => renderNewOrder(view), products: () => renderProducts(view),
     inbox: () => renderInbox(view, a, b), reservations: () => renderReservations(view),
-    users: () => renderUsers(view), settings: () => renderSettings(view),
+    users: () => renderUsers(view), settings: () => renderSettings(view), reports: () => renderReports(view),
   }[page || ''];
   Promise.resolve(run ? run() : renderOrders(view)).catch((e) => { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; });
 }
@@ -97,7 +186,7 @@ async function renderOrders(view) {
         <td>${esc(o.customer_name)}<div class="muted small">${esc(o.customer_contact)}</div></td>
         <td class="small">${esc(o.fulfillment)}${o.schedule_at ? `<div class="muted">${esc(o.schedule_at.replace('T', ' '))}</div>` : ''}</td>
         <td class="price">${peso(o.total)}</td>
-        <td>${pill(o.payment_status)}<div class="muted small">${esc(label(o.payment_method))}</div></td>
+        <td>${pill(o.payment_status)}<div class="muted small">${esc(o.payment_channel || label(o.payment_method))}</div></td>
         <td>${pill(o.status)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">No orders here.</td></tr>`}</tbody>
     </table></div>`;
   $$('[data-f]', view).forEach((b) => b.onclick = () => { S.orderFilter = b.dataset.f; renderOrders(view); });
@@ -117,7 +206,7 @@ async function renderOrder(view, id) {
         <div class="row between"><h1>${esc(o.code)}</h1><div class="row">${pill(o.status)} ${pill(o.payment_status)}</div></div>
         <div class="muted small">${esc(o.merchant_name)} · placed ${when(o.created_at)}${o.placed_by_staff ? ' by admin' : ''}${o.dispatched_at ? ` · dispatched ${when(o.dispatched_at)}` : ''}</div>
         <div><b>${esc(o.customer_name)}</b> · ${esc(o.customer_contact)}</div>
-        <div>${esc(label(o.fulfillment))}${o.address ? ': ' + esc(o.address) : ''}${o.schedule_at ? `<br><span class="muted small">Wanted: ${esc(o.schedule_at.replace('T', ' '))}</span>` : ''}</div>
+        <div>${esc(label(o.fulfillment))}${o.delivery_area ? ` · <b>${esc(o.delivery_area)}</b>` : ''}${o.address ? ': ' + esc(o.address) : ''}${o.schedule_at ? `<br><span class="muted small">Wanted: ${esc(o.schedule_at.replace('T', ' '))}</span>` : ''}</div>
         ${o.notes ? `<div class="panel warn"><b>Note:</b> ${esc(o.notes)}</div>` : ''}
         <h3>Dispatch checklist</h3>
         <div>${o.items.map((i) => `<label class="line" style="font-weight:400;cursor:pointer">
@@ -133,7 +222,7 @@ async function renderOrder(view, id) {
           <select id="status">${['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'].map((s) => `<option ${s === o.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
           <button class="btn ghost small" id="set-status">Set status</button></div>
         <div class="card stack"><h3>Payment</h3>
-          <div>${esc(label(o.payment_method))}${o.payment_ref ? ` · Ref <b>${esc(o.payment_ref)}</b>` : ''}</div>
+          <div>${esc(o.payment_channel || label(o.payment_method))}${o.payment_ref ? ` · Ref <b>${esc(o.payment_ref)}</b>` : ''}</div>
           <p class="muted small">Check your GCash / bank app for this reference and amount (${peso(o.total)}) before verifying.</p>
           <div class="row">
             <button class="btn ok small" data-pay="verified">Verify paid</button>
@@ -325,7 +414,10 @@ async function renderProducts(view) {
         ${isAdmin() && !p.id ? `<div><label>Owner shop</label><select name="merchant_id">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>` : '<div></div>'}
       </div>
       <div><label>Description</label><textarea name="description" rows="2">${esc(p.description || '')}</textarea></div>
-      <div><label>Photo link</label><input name="image_url" value="${esc(p.image_url || '')}" placeholder="https://… or /menu/…"></div>
+      ${photoField('image_url', 'Photo', p.image_url)}
+      <div><label>When it can be ordered <span class="muted small">(leave empty for any time the shop is open)</span></label>
+        <div class="row" style="gap:.25rem .75rem">${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((dn, i) => `<label style="font-weight:400;margin:0"><input type="checkbox" name="sch_day" value="${i}" ${p.schedule?.days?.includes(i) ? 'checked' : ''}> ${dn}</label>`).join('')}</div>
+        <div class="row" style="margin-top:.4rem"><span class="small muted">From</span><input type="time" name="sch_from" value="${esc(p.schedule?.from || '')}" style="width:auto"><span class="small muted">until</span><input type="time" name="sch_to" value="${esc(p.schedule?.to || '')}" style="width:auto"></div></div>
       <div><label>Options</label><textarea name="options_text" rows="3" placeholder="Choice: Plain = 0 | Pork = 70 | Chicken = 30\n+ Add-ons: Bacon = 80 | Mushroom = 50">${esc(optsToText(p.options))}</textarea>
         <p class="muted small">One group per line: <code>Name: choice = extra price | choice = extra price</code>. Start a line with <code>+</code> for optional add-ons customers can tick several of. Prices are added to the base price.</p></div>
       <label style="font-weight:400"><input type="checkbox" name="brand_shared" ${p.brand_shared ? 'checked' : ''}> Sold at every branch of the owner's brand</label>
@@ -333,8 +425,11 @@ async function renderProducts(view) {
         <select data-shop="${m.id}" data-was="${stateAt(p, m.id)}" style="width:auto;min-height:36px;padding:4px 10px">${['available', 'paused', 'not_sold'].map((k) => `<option value="${k}" ${k === stateAt(p, m.id) ? 'selected' : ''}>${STATE_LABEL[k]}</option>`).join('')}</select></div>`).join('')}</div></div>` : ''}
       <div class="row"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button" id="pf-cancel">Cancel</button></div></form>`;
     $('#pf-cancel').onclick = () => { $('#form-slot').innerHTML = ''; };
+    bindUploads($('#pf'));
     onSubmit($('#pf'), async (d) => {
-      const bodyData = { name: d.name, price: Number(d.price), category: d.category, subcategory: d.subcategory, badge: d.badge,
+      const days = $$('input[name=sch_day]:checked', $('#pf')).map((c) => Number(c.value));
+      const schedule = days.length || d.sch_from || d.sch_to ? { days, from: d.sch_from || null, to: d.sch_to || null } : null;
+      const bodyData = { schedule, name: d.name, price: Number(d.price), category: d.category, subcategory: d.subcategory, badge: d.badge,
         description: d.description, image_url: d.image_url, brand_shared: !!d.brand_shared, options: textToOpts(d.options_text || ''),
         merchant_id: Number(d.merchant_id) || undefined };
       let id = p.id;
@@ -439,6 +534,46 @@ async function renderUsers(view) {
   });
 }
 
+// ---------------------------------------------------------------- reports
+async function renderReports(view) {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const back = (n) => new Date(Date.parse(today) - n * 86400e3).toISOString().slice(0, 10);
+  S.rep = S.rep || { from: back(6), to: today, shop: '' };
+  const qs = new URLSearchParams({ from: S.rep.from, to: S.rep.to, ...(S.rep.shop ? { merchant_id: S.rep.shop } : {}) });
+  const r = await api('/api/staff/reports?' + qs);
+  const max = Math.max(1, ...r.by_day.map((d) => d.sales));
+  const table = (rows, cols) => rows.length ? `<table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows.map((x) => `<tr>${cols.map((c) => `<td>${c[1](x)}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<p class="muted small" style="padding:1rem">No sales in this period.</p>';
+  view.innerHTML = `
+    <div class="row between"><h1>Sales reports</h1>
+      <div class="row">
+        ${[['Today', 0, 0], ['7 days', 6, 0], ['30 days', 29, 0]].map(([t, a]) => `<button class="chip ${S.rep.from === back(a) && S.rep.to === today ? 'on' : ''}" data-range="${a}">${t}</button>`).join('')}
+        <input type="date" id="r-from" value="${S.rep.from}" style="width:auto"> – <input type="date" id="r-to" value="${S.rep.to}" style="width:auto">
+        ${isAdmin() ? `<select id="r-shop" style="width:auto"><option value="">All shops</option>${S.merchants.map((m) => `<option value="${m.id}" ${String(m.id) === S.rep.shop ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
+      </div></div>
+    <p class="muted small" style="margin:.25rem 0 1rem">${esc(r.from)} to ${esc(r.to)} · cancelled orders not counted · "collected" counts verified payments and delivered orders.</p>
+    <div class="stats" style="margin-bottom:1rem">
+      <div class="card stat"><span class="muted small">Sales</span><b>${peso(r.totals.sales)}</b></div>
+      <div class="card stat"><span class="muted small">Orders</span><b>${r.totals.orders}</b></div>
+      <div class="card stat"><span class="muted small">Average order</span><b>${peso(r.totals.average)}</b></div>
+      <div class="card stat"><span class="muted small">Collected</span><b>${peso(r.totals.collected)}</b></div>
+      <div class="card stat"><span class="muted small">Delivery fees</span><b>${peso(r.totals.delivery_fees)}</b></div>
+    </div>
+    <div class="card" style="margin-bottom:1rem"><h3>Sales by day</h3>
+      <div class="bars">${r.by_day.map((d) => `<div class="bar" title="${esc(d.day)}: ${peso(d.sales)}, ${d.orders} orders"><span style="height:${Math.max(3, (d.sales / max) * 100)}%"></span><small>${esc(d.day.slice(5))}</small></div>`).join('') || '<p class="muted small">No sales yet.</p>'}</div></div>
+    <div class="grid wide">
+      <div class="card" style="padding:0"><h3 style="padding:1rem 1rem 0">Best sellers</h3>${table(r.top_items, [['Item', (x) => esc(x.item)], ['Qty', (x) => x.qty], ['Sales', (x) => peso(x.sales)]])}</div>
+      <div class="card" style="padding:0"><h3 style="padding:1rem 1rem 0">Popular options</h3>${table(r.top_options, [['Option', (x) => esc(x.option)], ['Times ordered', (x) => x.qty]])}</div>
+      ${isAdmin() ? `<div class="card" style="padding:0"><h3 style="padding:1rem 1rem 0">By shop</h3>${table(r.by_shop, [['Shop', (x) => esc(x.shop)], ['Orders', (x) => x.orders], ['Sales', (x) => peso(x.sales)]])}</div>` : ''}
+      <div class="card" style="padding:0"><h3 style="padding:1rem 1rem 0">Payment</h3>${table(r.by_payment, [['Method', (x) => esc(label(x.method))], ['Orders', (x) => x.orders], ['Sales', (x) => peso(x.sales)]])}
+        <p class="small muted" style="padding:0 1rem 1rem">${r.by_fulfillment.map((x) => `${esc(label(x.fulfillment))}: ${x.orders}`).join(' · ')}</p></div>
+    </div>`;
+  const go = () => renderReports(view);
+  $$('[data-range]', view).forEach((b) => b.onclick = () => { S.rep.from = back(Number(b.dataset.range)); S.rep.to = today; go(); });
+  $('#r-from').onchange = (e) => { S.rep.from = e.target.value; go(); };
+  $('#r-to').onchange = (e) => { S.rep.to = e.target.value; go(); };
+  const rs = $('#r-shop'); if (rs) rs.onchange = () => { S.rep.shop = rs.value; go(); };
+}
+
 // ---------------------------------------------------------------- settings
 async function renderSettings(view) {
   S.merchants = (await api('/api/catalog')).merchants;
@@ -448,14 +583,21 @@ async function renderSettings(view) {
       ${editable.map((m) => `<form class="card" data-m="${m.id}"><h3>${esc(m.name)}</h3>
         <label style="font-weight:400"><input type="checkbox" name="is_open" ${m.is_open ? 'checked' : ''} style="width:auto"> Accepting online orders</label>
         <div class="field" style="margin-top:.5rem"><label>Tagline <span class="muted small">(shown under the store name)</span></label><input name="tagline" maxlength="140" value="${esc(m.tagline || '')}"></div>
-        <div class="field"><label>Opening hours</label><input name="hours" maxlength="120" value="${esc(m.hours || '')}" placeholder="Daily 7:00 AM – 9:00 PM"></div>
-        <div class="two">
-          <div class="field"><label>Cover photo link</label><input name="cover_url" value="${esc(m.cover_url || '')}" placeholder="https://…"></div>
-          <div class="field"><label>Logo link</label><input name="logo_url" value="${esc(m.logo_url || '')}" placeholder="https://…"></div>
-        </div>
+        <div class="field"><label>Address</label><input name="address" maxlength="200" value="${esc(m.address || '')}"></div>
+        <div class="field"><label>Opening hours <span class="muted small">(orders are only accepted in these hours; customers can pre-order for later)</span></label>
+          <label style="font-weight:400"><input type="checkbox" name="hours_on" ${m.hours_week ? 'checked' : ''}> Use opening hours</label>
+          <div class="hours-grid" ${m.hours_week ? '' : 'hidden'}>${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((dn, i) => {
+            const h = m.hours_week?.[i];
+            return `<div class="row" style="gap:.5rem;margin:.2rem 0"><label style="font-weight:400;margin:0;width:70px"><input type="checkbox" name="open_${i}" ${!m.hours_week || h ? 'checked' : ''}> ${dn}</label>
+              <input type="time" name="from_${i}" value="${h?.[0] || '07:00'}" style="width:auto;min-height:36px;padding:4px 8px"> – <input type="time" name="to_${i}" value="${h?.[1] || '21:00'}" style="width:auto;min-height:36px;padding:4px 8px"></div>`;
+          }).join('')}</div></div>
+        <div class="field"><label>Hours shown to customers</label><input name="hours" maxlength="120" value="${esc(m.hours || '')}" placeholder="Daily 7:00 AM – 9:00 PM"></div>
+        <div class="stack" style="margin-bottom:.75rem">${photoField('cover_url', 'Cover photo', m.cover_url)}${photoField('logo_url', 'Logo', m.logo_url)}</div>
         <div class="field"><label>Phone</label><input name="phone" value="${esc(m.phone || '')}"></div>
         <a class="small" href="/#/store/${m.id}" target="_blank" rel="noopener">See this store as customers do ↗</a>
-        <div class="field"><label>Delivery fee (₱)</label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
+        <div class="field"><label>Delivery fee (₱) <span class="muted small">(used when no delivery areas are listed)</span></label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
+        <div class="field"><label>Delivery areas <span class="muted small">(one per line: <code>Area = fee</code>; leave empty to deliver anywhere at the fee above)</span></label>
+          <textarea name="zones" rows="3" placeholder="Poblacion = 40&#10;Larena = 120">${esc((m.delivery_zones || []).map((z) => `${z.area} = ${z.fee}`).join('\n'))}</textarea></div>
         <div class="field"><label>Payment details shown to customers</label><textarea name="payment_info" rows="2" placeholder="GCash 09xx… (Name)">${esc(m.payment_info || '')}</textarea></div>
         <button class="btn" type="submit">Save</button></form>`).join('')}
       ${S.me.role === 'assistant' ? '' : ''}
@@ -464,10 +606,22 @@ async function renderSettings(view) {
         <div class="field"><label>New password (8+)</label><input type="password" name="password" minlength="8" required></div>
         <button class="btn" type="submit">Change password</button></form>
     </div>`;
-  $$('[data-m]', view).forEach((f) => onSubmit(f, async (d) => {
-    await api(`/api/staff/merchants/${f.dataset.m}`, { method: 'PUT', body: { ...d, is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee) } });
-    toast('Saved');
-  }));
+  $$('[data-m]', view).forEach((f) => {
+    bindUploads(f);
+    $('input[name=hours_on]', f).onchange = (e) => { $('.hours-grid', f).hidden = !e.target.checked; };
+    onSubmit(f, async (d) => {
+      const hours_week = d.hours_on ? Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [i, d[`open_${i}`] ? [d[`from_${i}`], d[`to_${i}`]] : null])) : null;
+      const delivery_zones = (d.zones || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+        const m2 = l.match(/^(.*?)\s*=\s*([\d.]+)$/);
+        if (!m2) throw new Error(`Delivery area line needs "Area = fee": ${l}`);
+        return { area: m2[1], fee: Number(m2[2]) };
+      });
+      await api(`/api/staff/merchants/${f.dataset.m}`, { method: 'PUT', body: {
+        is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee), tagline: d.tagline, hours: d.hours, address: d.address,
+        cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, payment_info: d.payment_info, hours_week, delivery_zones } });
+      toast('Saved');
+    });
+  });
   onSubmit($('#pw'), async (d, f) => { await api('/api/staff/password', { body: d }); toast('Password changed'); f.reset(); });
 }
 

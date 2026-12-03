@@ -29,7 +29,10 @@ CREATE TABLE merchants (
   tagline       TEXT,
   hours         TEXT,                     -- free text, e.g. "Daily 7:00 AM – 9:00 PM"
   cover_url     TEXT,
-  logo_url      TEXT
+  logo_url      TEXT,
+  address       TEXT,
+  hours_json    TEXT,                     -- {"0":["07:00","21:00"] | null, ... "6": ...}; empty = not enforced
+  delivery_zones TEXT                     -- [{area, fee}]; empty = flat delivery_fee
 );
 
 -- brand_shared = 1 → item shows at every branch of the same brand
@@ -48,7 +51,8 @@ CREATE TABLE products (
   subcategory   TEXT,                      -- e.g. "Rice Bowls" under "Going Solo"
   options       TEXT,                      -- JSON [{name, type: one|many, choices: [{label, add}]}]
   badge         TEXT,                      -- e.g. "Best seller"
-  sort_order    INTEGER NOT NULL DEFAULT 0 -- menu order (categories appear in this order)
+  sort_order    INTEGER NOT NULL DEFAULT 0, -- menu order (categories appear in this order)
+  schedule      TEXT                       -- {days:[0..6], from:"HH:MM", to:"HH:MM"} when an item can be ordered
 );
 CREATE INDEX idx_products_merchant ON products(merchant_id);
 
@@ -127,6 +131,8 @@ CREATE TABLE orders (
   delivery_fee    REAL NOT NULL DEFAULT 0,
   total           REAL NOT NULL,
   dispatched_at   TEXT,
+  delivery_area   TEXT,
+  payment_channel TEXT,                      -- e.g. GCash, Maya (payment_method stays within the CHECK list)
   created_at      TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );

@@ -8,12 +8,15 @@ const BISTRO_MIN_DAYS_AHEAD = 3;
 
 const ORDER_STATUSES = ['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'];
 const PAYMENT_STATUSES = ['unpaid', 'pending_verification', 'verified', 'rejected'];
-const PAYMENT_METHODS = ['gcash', 'bank', 'cod', 'pay_at_branch'];
+const PAYMENT_METHODS = ['gcash', 'maya', 'bank', 'cod', 'pay_at_branch'];
+// stored method (DB constraint) and the channel shown to people
+const PAY_CHANNEL = { gcash: ['gcash', 'GCash'], maya: ['gcash', 'Maya'], bank: ['bank', 'Bank transfer'], cod: ['cod', 'Cash on delivery'], pay_at_branch: ['pay_at_branch', 'Pay at branch'] };
 const RESERVATION_STATUSES = ['pending', 'confirmed', 'downpayment_paid', 'completed', 'cancelled'];
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/media/') && request.method === 'GET') return serveMedia(env, url);
     if (!url.pathname.startsWith('/api/')) {
       return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
     }
@@ -26,6 +29,22 @@ export default {
     }
   },
 };
+
+// ---------------------------------------------------------------- uploaded photos (R2)
+async function serveMedia(env, url) {
+  const key = decodeURIComponent(url.pathname.slice('/media/'.length));
+  if (!/^uploads\/[\w/.-]+$/.test(key) || key.includes('..')) return new Response('Not found', { status: 404 });
+  const headers = new Headers({ 'x-content-type-options': 'nosniff', 'cache-control': 'public, max-age=31536000, immutable' });
+  if (env.MEDIA) { // R2, if it has been enabled
+    const obj = await env.MEDIA.get(key);
+    if (obj) { obj.writeHttpMetadata(headers); headers.set('etag', obj.httpEtag); return new Response(obj.body, { headers }); }
+  }
+  if (env.MEDIA_KV) { // KV
+    const { value, metadata } = await env.MEDIA_KV.getWithMetadata(key, { type: 'stream', cacheTtl: 86400 });
+    if (value) { headers.set('content-type', metadata?.type || 'application/octet-stream'); return new Response(value, { headers }); }
+  }
+  return new Response('Not found', { status: 404 });
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -145,6 +164,83 @@ function canActOnMerchant(staff, merchantId) {
   return staff.role === 'admin' || (staff.role === 'merchant' && staff.merchant_id === merchantId);
 }
 
+// ---------------------------------------------------------------- time, hours, schedules (Asia/Manila)
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function manilaNow() {
+  const t = new Date(Date.now() + 8 * 3600e3);
+  return { day: t.getUTCDay(), hm: t.toISOString().slice(11, 16), date: t.toISOString().slice(0, 10), ts: Date.now() };
+}
+// "YYYY-MM-DDTHH:MM" typed by a customer in Manila time
+function manilaAt(local) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(local || '');
+  if (!m) return null;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
+  return { day: d.getUTCDay(), hm: `${m[4]}:${m[5]}`, date: `${m[1]}-${m[2]}-${m[3]}`, ts: d.getTime() - 8 * 3600e3 };
+}
+const parseJson = (raw, fallback) => { if (!raw) return fallback; try { return typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return fallback; } };
+const HM = /^([01]\d|2[0-3]):[0-5]\d$/;
+const to12 = (hm) => { const [h, mi] = hm.split(':').map(Number); return `${((h + 11) % 12) + 1}:${String(mi).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+// hours: {"0": ["07:00","21:00"] | null, ... "6": ...}; no hours set = not enforced
+function withinHours(hours, at) {
+  if (!hours) return true;
+  const h = hours[at.day];
+  if (!h) return false;
+  const [o, c] = h;
+  return c > o ? at.hm >= o && at.hm < c : at.hm >= o || at.hm < c;
+}
+function nextOpening(hours, at) {
+  if (!hours) return null;
+  for (let i = 0; i < 7; i++) {
+    const day = (at.day + i) % 7;
+    const h = hours[day];
+    if (!h) continue;
+    if (i === 0 && at.hm >= h[0]) continue;
+    return `Opens ${i === 0 ? 'today' : i === 1 ? 'tomorrow' : DAY_NAMES[day]} ${to12(h[0])}`;
+  }
+  return null;
+}
+function cleanHours(v) {
+  if (v === null || v === '') return null;
+  if (typeof v !== 'object') fail(400, 'Invalid opening hours');
+  const out = {};
+  for (let d = 0; d < 7; d++) {
+    const h = v[d] ?? v[String(d)];
+    if (!h) { out[d] = null; continue; }
+    if (!Array.isArray(h) || !HM.test(h[0]) || !HM.test(h[1]) || h[0] === h[1]) fail(400, `Check the hours for ${DAY_NAMES[d]} (use HH:MM)`);
+    out[d] = [h[0], h[1]];
+  }
+  return out;
+}
+// item schedule: {days:[0..6], from:"11:00", to:"21:00"}; missing parts = no limit
+function scheduleOk(sch, at) {
+  if (!sch) return true;
+  if (Array.isArray(sch.days) && sch.days.length && !sch.days.includes(at.day)) return false;
+  if (sch.from && at.hm < sch.from) return false;
+  if (sch.to && at.hm >= sch.to) return false;
+  return true;
+}
+function describeSchedule(sch) {
+  if (!sch) return '';
+  const days = Array.isArray(sch.days) && sch.days.length && sch.days.length < 7
+    ? (sch.days.length === 2 && sch.days.includes(0) && sch.days.includes(6) ? 'weekends' : sch.days.map((d) => DAY_NAMES[d]).join(', ')) : 'daily';
+  const time = sch.from && sch.to ? `${to12(sch.from)}–${to12(sch.to)}` : sch.from ? `from ${to12(sch.from)}` : sch.to ? `until ${to12(sch.to)}` : '';
+  return `Available ${days}${time ? ' ' + time : ''}`;
+}
+function cleanSchedule(v) {
+  if (!v || (typeof v === 'object' && !v.days?.length && !v.from && !v.to)) return null;
+  const days = [...new Set((Array.isArray(v.days) ? v.days : []).map(int).filter((d) => d >= 0 && d <= 6))].sort();
+  const from = v.from ? str(v.from, 5) : null;
+  const to = v.to ? str(v.to, 5) : null;
+  if ((from && !HM.test(from)) || (to && !HM.test(to))) fail(400, 'Use HH:MM for item times');
+  return { days, from, to };
+}
+// delivery areas: [{area, fee}]
+function cleanZones(v) {
+  if (!v) return [];
+  if (!Array.isArray(v)) fail(400, 'Invalid delivery areas');
+  return v.slice(0, 60).map((z) => ({ area: str(z.area, 60), fee: money(Math.max(0, Number(z.fee) || 0)) })).filter((z) => z.area);
+}
+
 // ---------------------------------------------------------------- catalog
 
 async function loadCatalog(env, includeUnavailable = false) {
@@ -157,6 +253,14 @@ async function loadCatalog(env, includeUnavailable = false) {
   for (const h of (await env.DB.prepare('SELECT product_id, merchant_id FROM product_hidden').all()).results) {
     if (!paused.has(h.product_id)) paused.set(h.product_id, new Set());
     paused.get(h.product_id).add(h.merchant_id);
+  }
+  const now = manilaNow();
+  for (const m of merchants) {
+    m.hours_week = parseJson(m.hours_json, null);
+    delete m.hours_json;
+    m.delivery_zones = parseJson(m.delivery_zones, []);
+    m.open_now = !!m.is_open && withinHours(m.hours_week, now);
+    m.next_open = m.is_open && !m.open_now ? nextOpening(m.hours_week, now) : null;
   }
   const byId = new Map(merchants.map((m) => [m.id, m]));
   // extra shops an item is sold at, across brands (e.g. specialty cakes at every shop but the flower shop)
@@ -176,6 +280,9 @@ async function loadCatalog(env, includeUnavailable = false) {
     p.paused_ids = [...off].filter((id) => ids.has(id));
     p.outlet_ids = outlets.get(p.id) || [];
     p.options = parseOptions(p.options);
+    p.schedule = parseJson(p.schedule, null);
+    p.schedule_text = describeSchedule(p.schedule);
+    p.available_now = scheduleOk(p.schedule, now);
   }
   return { merchants, products };
 }
@@ -229,7 +336,8 @@ async function saveOutlets(env, productId, ownerId, list) {
 }
 
 // Validates items and groups them per merchant with server-side prices
-async function priceItems(env, items) {
+async function priceItems(env, items, at = null) {
+  const when = at || manilaNow();
   if (!Array.isArray(items) || items.length === 0) fail(400, 'Your cart is empty');
   if (items.length > 100) fail(400, 'Too many items');
   const { merchants, products } = await loadCatalog(env);
@@ -245,6 +353,10 @@ async function priceItems(env, items) {
     if (!qty || qty < 1 || qty > 999) fail(400, `Invalid quantity for ${p.name}`);
     const m = mById.get(mid);
     if (!m.is_open) fail(400, `${m.name} is not accepting orders right now`);
+    if (!withinHours(m.hours_week, when)) {
+      fail(400, at ? `${m.name} is closed at the time you picked` : `${m.name} is closed right now${m.next_open ? ` (${m.next_open.toLowerCase()})` : ''}. Pick a later time to pre-order.`);
+    }
+    if (!scheduleOk(p.schedule, when)) fail(400, `${p.name}: ${p.schedule_text.toLowerCase()}`);
     if (!groups.has(mid)) groups.set(mid, { merchant: m, lines: [], subtotal: 0 });
     const g = groups.get(mid);
     const { price, label } = applyOptions(p, it.opts);
@@ -255,17 +367,27 @@ async function priceItems(env, items) {
 }
 
 async function insertOrder(env, g, o) {
-  const fee = o.fulfillment === 'delivery' ? g.merchant.delivery_fee : 0;
+  let fee = 0;
+  if (o.fulfillment === 'delivery') {
+    const zones = g.merchant.delivery_zones || [];
+    if (zones.length) {
+      const z = zones.find((x) => x.area.toLowerCase() === (o.delivery_area || '').toLowerCase());
+      if (!z) fail(400, `${g.merchant.name} doesn't deliver to ${o.delivery_area || 'that area'}. Choose an area from the list or pick up.`);
+      fee = z.fee;
+    } else fee = g.merchant.delivery_fee;
+  }
   const code = randomCode('JN');
   const paymentStatus = (o.payment_method === 'gcash' || o.payment_method === 'bank') && o.payment_ref
     ? 'pending_verification' : 'unpaid';
   const res = await env.DB.prepare(
     `INSERT INTO orders (code, checkout_id, customer_id, merchant_id, placed_by_staff, customer_name, customer_contact,
-       fulfillment, address, schedule_at, notes, payment_method, payment_ref, payment_status, subtotal, delivery_fee, total)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`
+       fulfillment, address, schedule_at, notes, payment_method, payment_ref, payment_status, subtotal, delivery_fee, total,
+       delivery_area, payment_channel)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`
   ).bind(code, o.checkout_id ?? null, o.customer_id ?? null, g.merchant.id, o.staff_id ?? null,
     o.customer_name, o.customer_contact, o.fulfillment, o.address || null, o.schedule_at || null, o.notes || null,
-    o.payment_method, o.payment_ref || null, paymentStatus, g.subtotal, fee, money(g.subtotal + fee)).first();
+    o.payment_method, o.payment_ref || null, paymentStatus, g.subtotal, fee, money(g.subtotal + fee),
+    o.delivery_area || null, o.payment_channel || null).first();
   await env.DB.batch(g.lines.map((l) =>
     env.DB.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?,?,?,?,?)')
       .bind(res.id, l.product_id, l.name, l.price, l.qty)));
@@ -279,9 +401,19 @@ function readOrderOptions(b) {
   if (fulfillment === 'pickup' && payment_method === 'cod') fail(400, 'Cash on delivery is only for delivery orders');
   const address = str(b.address, 300);
   if (fulfillment === 'delivery' && !address) fail(400, 'Delivery address is required');
+  const schedule_at = str(b.schedule_at, 40);
+  let at = null;
+  if (schedule_at) {
+    at = manilaAt(schedule_at);
+    if (!at) fail(400, 'Invalid date and time');
+    if (at.ts < Date.now() - 10 * 60e3) fail(400, 'The time you picked has already passed');
+    if (at.ts > Date.now() + 30 * 86400e3) fail(400, 'Orders can be scheduled up to 30 days ahead');
+  }
+  const [method, channel] = PAY_CHANNEL[payment_method];
   return {
-    fulfillment, payment_method, address,
-    schedule_at: str(b.schedule_at, 40),
+    fulfillment, payment_method: method, payment_channel: channel, address, at,
+    schedule_at,
+    delivery_area: fulfillment === 'delivery' ? str(b.delivery_area, 60) : '',
     notes: str(b.notes, 500),
     payment_ref: str(b.payment_ref, 80),
   };
@@ -377,7 +509,7 @@ async function route(request, env, url) {
     const u = await requireCustomer(request, env);
     const b = await body(request);
     const opts = readOrderOptions(b);
-    const groups = await priceItems(env, b.items);
+    const groups = await priceItems(env, b.items, opts.at);
     const checkout = await env.DB.prepare('INSERT INTO checkouts (customer_id) VALUES (?) RETURNING id').bind(u.id).first();
     const orders = [];
     for (const g of groups) {
@@ -405,12 +537,12 @@ async function route(request, env, url) {
     const b = await body(request);
     const ref = str(b.payment_ref, 80);
     if (!ref) fail(400, 'Enter the payment reference number');
-    const method = b.payment_method === 'bank' ? 'bank' : 'gcash';
+    const [method, channel] = PAY_CHANNEL[b.payment_method === 'bank' ? 'bank' : b.payment_method === 'maya' ? 'maya' : 'gcash'];
     const o = await env.DB.prepare('SELECT * FROM orders WHERE code = ? AND customer_id = ?').bind(match[1], u.id).first();
     if (!o) fail(404, 'Order not found');
     if (o.payment_status === 'verified') fail(400, 'Payment already verified');
-    await env.DB.prepare(`UPDATE orders SET payment_method = ?, payment_ref = ?, payment_status = 'pending_verification',
-      updated_at = datetime('now') WHERE id = ?`).bind(method, ref, o.id).run();
+    await env.DB.prepare(`UPDATE orders SET payment_method = ?, payment_channel = ?, payment_ref = ?, payment_status = 'pending_verification',
+      updated_at = datetime('now') WHERE id = ?`).bind(method, channel, ref, o.id).run();
     return json({ ok: true });
   }
 
@@ -540,7 +672,7 @@ async function route(request, env, url) {
     if (!customer_name || !customer_contact) fail(400, 'Customer name and contact are required');
     const targetMerchant = int(b.merchant_id);
     const items = (b.items || []).map((i) => ({ ...i, merchant_id: targetMerchant }));
-    const groups = await priceItems(env, items);
+    const groups = await priceItems(env, items, opts.at);
     const created = await insertOrder(env, groups[0], { ...opts, staff_id: s.id, customer_name, customer_contact });
     if (opts.payment_ref) {
       await env.DB.prepare(`UPDATE orders SET payment_status = 'verified' WHERE id = ?`).bind(created.id).run();
@@ -617,6 +749,7 @@ async function route(request, env, url) {
     ).bind(merchantId, b.brand_shared ? 1 : 0, name, str(b.description, 500) || null, str(b.category, 60) || null,
       str(b.subcategory, 60) || null, money(price), str(b.image_url, 500) || null, b.available === false ? 0 : 1,
       JSON.stringify(cleanOptions(b.options)), str(b.badge, 30) || null, int(b.sort_order) || 0).first();
+    if (b.schedule !== undefined) await env.DB.prepare('UPDATE products SET schedule = ? WHERE id = ?').bind(JSON.stringify(cleanSchedule(b.schedule)), row.id).run();
     if (s.role === 'admin' && b.outlet_ids !== undefined) await saveOutlets(env, row.id, merchantId, b.outlet_ids);
     return json({ ok: true, id: row.id });
   }
@@ -638,6 +771,7 @@ async function route(request, env, url) {
       b.brand_shared === undefined ? pr.brand_shared : (b.brand_shared ? 1 : 0),
       b.options === undefined ? pr.options : JSON.stringify(cleanOptions(b.options)),
       keep('badge', 30), b.sort_order === undefined ? pr.sort_order : int(b.sort_order) || 0, pr.id).run();
+    if (b.schedule !== undefined) await env.DB.prepare('UPDATE products SET schedule = ? WHERE id = ?').bind(JSON.stringify(cleanSchedule(b.schedule)), pr.id).run();
     if (b.outlet_ids !== undefined) {
       if (s.role !== 'admin') fail(403, 'Only admin can choose which other shops sell an item');
       await saveOutlets(env, pr.id, pr.merchant_id, b.outlet_ids);
@@ -700,11 +834,13 @@ async function route(request, env, url) {
       return v;
     };
     await env.DB.prepare(`UPDATE merchants SET phone = ?, payment_info = ?, is_open = ?, delivery_fee = ?,
-        tagline = ?, hours = ?, cover_url = ?, logo_url = ? WHERE id = ?`)
+        tagline = ?, hours = ?, cover_url = ?, logo_url = ?, address = ?, hours_json = ?, delivery_zones = ? WHERE id = ?`)
       .bind(keep('phone', 40), keep('payment_info', 500),
         b.is_open === undefined ? cur.is_open : (b.is_open ? 1 : 0),
         b.delivery_fee === undefined ? cur.delivery_fee : money(Math.max(0, Number(b.delivery_fee) || 0)),
-        keep('tagline', 140), keep('hours', 120), url('cover_url'), url('logo_url'), mid).run();
+        keep('tagline', 140), keep('hours', 120), url('cover_url'), url('logo_url'), keep('address', 200),
+        b.hours_week === undefined ? cur.hours_json : JSON.stringify(cleanHours(b.hours_week)),
+        b.delivery_zones === undefined ? cur.delivery_zones : JSON.stringify(cleanZones(b.delivery_zones)), mid).run();
     return json({ ok: true });
   }
 
@@ -804,6 +940,67 @@ async function route(request, env, url) {
     if (!RESERVATION_STATUSES.includes(b.status)) fail(400, 'Invalid status');
     await env.DB.prepare('UPDATE reservations SET status = ? WHERE id = ?').bind(b.status, r.id).run();
     return json({ ok: true });
+  }
+
+  // ---------- staff: newest order id (for alerts)
+  if (p === '/api/staff/latest' && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const row = await env.DB.prepare(`SELECT MAX(id) AS id, SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending FROM orders ${s.role === 'merchant' ? 'WHERE merchant_id = ?' : ''}`)
+      .bind(...(s.role === 'merchant' ? [s.merchant_id] : [])).first();
+    const res = await env.DB.prepare(`SELECT COUNT(*) AS n FROM reservations WHERE status = 'pending' ${s.role === 'merchant' ? 'AND merchant_id = ?' : ''}`)
+      .bind(...(s.role === 'merchant' ? [s.merchant_id] : [])).first();
+    return json({ latest_id: row.id || 0, pending: row.pending || 0, pending_reservations: res.n || 0 });
+  }
+
+  // ---------- staff: sales reports (Manila dates, cancelled orders excluded)
+  if (p === '/api/staff/reports' && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const today = manilaNow().date;
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('from') || '') ? url.searchParams.get('from') : new Date(Date.parse(today) - 6 * 86400e3).toISOString().slice(0, 10);
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('to') || '') ? url.searchParams.get('to') : today;
+    const where = [`o.status <> 'cancelled'`, `date(o.created_at, '+8 hours') BETWEEN ? AND ?`];
+    const args = [from, to];
+    if (s.role === 'merchant') { where.push('o.merchant_id = ?'); args.push(s.merchant_id); }
+    else if (int(url.searchParams.get('merchant_id'))) { where.push('o.merchant_id = ?'); args.push(int(url.searchParams.get('merchant_id'))); }
+    const W = 'WHERE ' + where.join(' AND ');
+    const q = (sql) => env.DB.prepare(sql).bind(...args);
+    const [totals, byDay, byShop, topItems, lines, byPay, byFul] = await env.DB.batch([
+      q(`SELECT COUNT(*) AS orders, COALESCE(SUM(o.total),0) AS sales, COALESCE(SUM(o.delivery_fee),0) AS delivery_fees,
+          SUM(CASE WHEN o.payment_status = 'verified' OR o.status IN ('delivered','completed') THEN o.total ELSE 0 END) AS collected
+          FROM orders o ${W}`),
+      q(`SELECT date(o.created_at, '+8 hours') AS day, COUNT(*) AS orders, SUM(o.total) AS sales FROM orders o ${W} GROUP BY day ORDER BY day`),
+      q(`SELECT m.name AS shop, COUNT(*) AS orders, SUM(o.total) AS sales FROM orders o JOIN merchants m ON m.id = o.merchant_id ${W} GROUP BY o.merchant_id ORDER BY sales DESC`),
+      q(`SELECT COALESCE(p.name, i.name) AS item, SUM(i.qty) AS qty, SUM(i.qty * i.price) AS sales FROM order_items i JOIN orders o ON o.id = i.order_id
+          LEFT JOIN products p ON p.id = i.product_id ${W} GROUP BY COALESCE(p.name, i.name) ORDER BY qty DESC LIMIT 15`),
+      q(`SELECT i.name, i.qty FROM order_items i JOIN orders o ON o.id = i.order_id ${W} AND i.name LIKE '%(%' LIMIT 5000`),
+      q(`SELECT COALESCE(o.payment_channel, o.payment_method) AS method, COUNT(*) AS orders, SUM(o.total) AS sales FROM orders o ${W} GROUP BY method ORDER BY sales DESC`),
+      q(`SELECT o.fulfillment, COUNT(*) AS orders FROM orders o ${W} GROUP BY o.fulfillment`),
+    ]);
+    const optCount = new Map();
+    for (const l of lines.results) {
+      const inside = l.name.slice(l.name.indexOf('(') + 1, l.name.lastIndexOf(')'));
+      for (const part of inside.split(', ')) optCount.set(part, (optCount.get(part) || 0) + l.qty);
+    }
+    const t = totals.results[0];
+    return json({ from, to, totals: { ...t, average: t.orders ? money(t.sales / t.orders) : 0 }, by_day: byDay.results, by_shop: byShop.results,
+      top_items: topItems.results, top_options: [...optCount].map(([option, qty]) => ({ option, qty })).sort((a, b) => b.qty - a.qty).slice(0, 12),
+      by_payment: byPay.results, by_fulfillment: byFul.results });
+  }
+
+  // ---------- staff: photo upload (R2)
+  if (p === '/api/staff/upload' && m === 'POST') {
+    await requireStaff(request, env, ['admin', 'merchant']);
+    if (!env.MEDIA && !env.MEDIA_KV) fail(503, 'Photo storage is not set up');
+    const form = await request.formData().catch(() => fail(400, 'Send the photo as a file'));
+    const file = form.get('file');
+    if (!file || typeof file === 'string') fail(400, 'Choose a photo');
+    const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[file.type];
+    if (!ext) fail(400, 'Use a JPG, PNG or WebP photo');
+    if (file.size > 5 * 1024 * 1024) fail(400, 'Photo must be 5 MB or smaller');
+    const key = `uploads/${new Date().toISOString().slice(0, 7)}/${randomToken(10)}.${ext}`;
+    if (env.MEDIA) await env.MEDIA.put(key, file.stream(), { httpMetadata: { contentType: file.type, cacheControl: 'public, max-age=31536000, immutable' } });
+    else await env.MEDIA_KV.put(key, await file.arrayBuffer(), { metadata: { type: file.type } });
+    return json({ ok: true, url: `/media/${key}` });
   }
 
   // ---------- staff: dashboard counts

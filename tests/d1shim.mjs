@@ -16,6 +16,6 @@ export function makeD1(schemaSql, seedSql) {
   return {
     raw: db,
     prepare: (sql) => new Stmt(sql),
-    batch: async (stmts) => Promise.all(stmts.map((s) => s.run())),
+    batch: async (stmts) => Promise.all(stmts.map((s) => (/^\s*SELECT/i.test(s.sql) ? s.all() : s.run()))),
   };
 }

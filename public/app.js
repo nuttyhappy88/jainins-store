@@ -121,7 +121,9 @@ const logo = (m, cls = '') => (m.logo_url
 const mark = (m, size = 32) => (m?.logo_url
   ? `<img class="mark" src="${esc(m.logo_url)}" alt="" width="${size}" height="${size}">`
   : `<span class="logo-badge" style="width:${size}px;height:${size}px;border-radius:${Math.round(size / 3)}px;box-shadow:none;background:var(--accent-soft)">${brandIcon(m, Math.round(size * .55))}</span>`);
-const openPill = (m) => (m.is_open ? '<span class="pill ok">Open for orders</span>' : '<span class="pill wait">Not taking orders</span>');
+const openPill = (m) => (!m.is_open ? '<span class="pill wait">Not taking orders</span>'
+  : m.open_now ? '<span class="pill ok">Open now</span>'
+  : `<span class="pill wait">Closed${m.next_open ? ` · ${esc(m.next_open)}` : ''} · pre-order</span>`);
 const deliveryText = (m) => (m.delivery_fee ? `Delivery ${peso(m.delivery_fee)}` : 'Free delivery');
 
 function greeting() {
@@ -146,6 +148,7 @@ function productCard(p, storeId) {
     <div class="well">${p.image_url ? `<img src="${esc(p.image_url)}" alt="" loading="lazy">` : brandIcon(seller, 44)}</div>
     <p class="name">${esc(p.name)}</p>
     ${from ? `<p class="from">${esc(from)}</p>` : p.description ? `<p class="desc">${esc(p.description)}</p>` : ''}
+    ${p.schedule_text ? `<p class="from" style="color:var(--amber)">${icon('clock', 12)} ${esc(p.schedule_text)}</p>` : ''}
     <div class="buy"><span class="price">${fp.varies ? '<small class="muted" style="font-weight:500;font-size:12px">from </small>' : ''}${peso(fp.min)}</span>
       ${canAdd ? `<button class="round-add" data-add="${p.id}" data-merchant="${fixed || ''}" aria-label="Add ${esc(p.name)}">${icon('plus', 20)}</button>`
         : '<span class="na">Closed now</span>'}</div>
@@ -253,7 +256,7 @@ function renderStore(view, id) {
         <h1 class="t-display">${esc(m.name)}</h1>
         ${m.tagline ? `<p>${esc(m.tagline)}</p>` : ''}
         <div class="meta">
-          <span>${icon('pin', 16)}${esc(m.location)}</span>
+          <span>${icon('pin', 16)}${esc(m.address || m.location)}</span>
           ${m.hours ? `<span>${icon('clock', 16)}${esc(m.hours)}</span>` : ''}
           <span>${icon('bike', 16)}${deliveryText(m)}</span>
         </div>
@@ -360,6 +363,7 @@ function openProduct(pid, mid) {
       <h2 style="font-size:22px;line-height:28px">${esc(p.name)}</h2>
       ${p.badge ? `<span class="pill badge-tag" style="align-self:flex-start">${esc(p.badge)}</span>` : ''}
       ${p.description ? `<p class="muted">${esc(p.description)}</p>` : ''}
+      ${p.schedule_text ? `<div class="panel warn small">${icon('clock', 16)} ${esc(p.schedule_text)}${p.available_now ? '' : '. Choose a time in that window at checkout.'}</div>` : ''}
       ${(p.options || []).map((g, gi) => `<div class="opt-group"><label>${esc(g.name)}${g.type === 'many' ? ' <span class="muted small">(optional)</span>' : ''}</label>
         <div class="opts">${g.choices.map((c, ci) => `<label class="opt"><input type="${g.type === 'one' ? 'radio' : 'checkbox'}" name="pv-o${gi}" value="${ci}" ${g.type === 'one' && ci === 0 ? 'checked' : ''}>
           <span>${esc(c.label)}${c.add ? ` <small>${c.add > 0 ? '+' : '−'}${peso(Math.abs(c.add))}</small>` : ''}</span></label>`).join('')}</div></div>`).join('')}
@@ -460,6 +464,7 @@ function openCart() {
 // ---------------------------------------------------------------- checkout
 const PAY = [
   ['gcash', 'GCash', 'send the reference number'],
+  ['maya', 'Maya', 'send the reference number'],
   ['bank', 'Bank transfer', 'send the reference number'],
   ['cod', 'Cash on delivery', ''],
   ['pay_at_branch', 'Pay at the branch', ''],
@@ -469,6 +474,13 @@ function renderCheckout(view) {
   const groups = cartGroups();
   if (!groups.length) { view.innerHTML = `<div class="empty">${icon('bag', 40)}<p>Your cart is empty.</p><a class="btn" href="#/">Start shopping</a></div>`; return; }
   const u = state.user;
+  const closed = groups.filter((g) => !g.m.open_now);
+  const timed = groups.flatMap((g) => g.lines.filter((l) => l.p.schedule && !l.p.available_now));
+  const needTime = closed.length > 0 || timed.length > 0;
+  const zoned = groups.filter((g) => g.m.delivery_zones?.length);
+  const areas = [...new Set(zoned.flatMap((g) => g.m.delivery_zones.map((z) => z.area)))];
+  const feeFor = (g, area) => (g.m.delivery_zones?.length ? (g.m.delivery_zones.find((z) => z.area === area)?.fee ?? null) : g.m.delivery_fee);
+  const minTime = new Date(Date.now() + 8 * 3600e3 + 30 * 60e3).toISOString().slice(0, 16);
   view.innerHTML = `
     <div class="page-title"><h1 class="t-display">Checkout</h1><p>${groups.length > 1 ? `${groups.length} shops, ${groups.length} separate orders` : `From ${esc(groups[0].m.name)}`}</p></div>
     <div class="grid wide" style="align-items:start">
@@ -479,19 +491,23 @@ function renderCheckout(view) {
             <label class="opt"><input type="radio" name="fulfillment" value="pickup"><span>${icon('store', 16)} Pick up at the branch</span></label>
           </div></div>
         <div id="addr-f"><label for="addr">Delivery address</label><textarea id="addr" name="address" rows="2" required placeholder="Barangay, street, landmark">${esc(u.address || '')}</textarea></div>
-        <div><label for="when">Preferred date and time <span class="muted small">(optional)</span></label><input id="when" type="datetime-local" name="schedule_at"></div>
+        ${areas.length ? `<div id="area-f"><label for="area">Delivery area</label><select id="area" name="delivery_area"><option value="">Choose your area</option>${areas.map((a) => `<option>${esc(a)}</option>`).join('')}</select></div>` : ''}
+        ${needTime ? `<div class="panel warn small">${icon('clock', 16)} ${closed.length ? `${closed.map((g) => esc(g.m.name)).join(', ')} ${closed.length > 1 ? 'are' : 'is'} closed right now${closed[0].m.next_open ? ` (${esc(closed[0].m.next_open.toLowerCase())})` : ''}.` : ''}
+          ${timed.length ? `${timed.map((l) => `${esc(l.p.name)}: ${esc(l.p.schedule_text.toLowerCase())}`).join('; ')}.` : ''} Pick a time below to pre-order.</div>` : ''}
+        <div><label for="when">${needTime ? 'When do you want it?' : 'Preferred date and time <span class="muted small">(optional, to pre-order)</span>'}</label>
+          <input id="when" type="datetime-local" name="schedule_at" min="${minTime}" ${needTime ? 'required' : ''}></div>
         <div><label>Payment</label>
           <div class="opts">${PAY.map(([v, t], i) => `<label class="opt"><input type="radio" name="payment_method" value="${v}" ${i === 0 ? 'checked' : ''}><span>${t}</span></label>`).join('')}</div></div>
         <div id="ref-f"><label for="ref">Payment reference number <span class="muted small">(you can add it later in Orders)</span></label><input id="ref" name="payment_ref" maxlength="80" inputmode="numeric"></div>
         <div><label for="notes">Notes for the shop <span class="muted small">(optional)</span></label><textarea id="notes" name="notes" rows="2" maxlength="500"></textarea></div>
         <button class="btn lg block" type="submit">Place order · <span id="co-btn-total"></span></button>
-        <p class="muted small">GCash and bank payments are checked by each shop before your order is prepared.</p>
+        <p class="muted small">GCash, Maya and bank payments are checked by each shop before your order is prepared.</p>
       </form>
       <div class="stack">
         ${groups.map((g) => `<div class="card stack" data-theme="${themeOf(g.m)}">
           <h3 class="row" style="gap:var(--space-2)">${mark(g.m)}${esc(g.m.name)}</h3>
           <div>${g.lines.map((l) => `<div class="row between small"><span>${l.qty} × ${esc(l.p.name)}${l.label ? ` <span class="muted">(${esc(l.label)})</span>` : ''}</span><span>${peso(l.unit * l.qty)}</span></div>`).join('')}</div>
-          <div class="row between small muted fee"><span>Delivery fee</span><span>${peso(g.m.delivery_fee)}</span></div>
+          <div class="row between small muted fee"><span>Delivery fee</span><span data-fee="${g.m.id}">${g.m.delivery_zones?.length ? 'choose area' : peso(g.m.delivery_fee)}</span></div>
           ${g.m.payment_info ? `<div class="panel small pay-to">${icon('wallet', 16)} Pay to: ${esc(g.m.payment_info)}</div>` : ''}
         </div>`).join('')}
         <div class="card row between"><b>Total</b><b class="price" style="font-size:20px" id="co-total"></b></div>
@@ -508,17 +524,25 @@ function renderCheckout(view) {
     const cod = $('input[value=cod]', form);
     cod.disabled = pickup;
     if (pickup && cod.checked) $('input[value=pay_at_branch]', form).checked = true;
-    const online = ['gcash', 'bank'].includes(val('payment_method'));
+    const online = ['gcash', 'maya', 'bank'].includes(val('payment_method'));
+    const area = $('#area')?.value || '';
+    const af = $('#area-f'); if (af) { af.classList.toggle('hidden', pickup); $('#area').required = !pickup; }
+    for (const g of groups) { const el = $(`[data-fee="${g.m.id}"]`); if (el && g.m.delivery_zones?.length) el.textContent = area ? (feeFor(g, area) === null ? 'not delivered here' : peso(feeFor(g, area))) : 'choose area'; }
     $('#ref-f').classList.toggle('hidden', !online);
     $$('.pay-to').forEach((e) => e.classList.toggle('hidden', !online));
-    const total = groups.reduce((s, g) => s + g.subtotal + (pickup ? 0 : g.m.delivery_fee), 0);
+    const total = groups.reduce((s, g) => s + g.subtotal + (pickup ? 0 : feeFor(g, area) || 0), 0);
     $('#co-total').textContent = peso(total);
     $('#co-btn-total').textContent = peso(total);
   };
   $$('input[type=radio]', form).forEach((r) => r.addEventListener('change', sync));
+  $('#area')?.addEventListener('change', sync);
   sync();
 
   onSubmit(form, async (data) => {
+    if (data.fulfillment === 'delivery' && data.delivery_area) {
+      const no = groups.filter((g) => feeFor(g, data.delivery_area) === null);
+      if (no.length) throw new Error(`${no.map((g) => g.m.name).join(', ')} doesn't deliver to ${data.delivery_area}. Choose pick-up or another area.`);
+    }
     const res = await api('/api/checkout', { body: { ...data, items: state.cart } });
     state.cart = []; saveCart();
     toast(`Order placed: ${res.orders.map((o) => o.code).join(', ')}`);
@@ -550,17 +574,17 @@ async function renderOrders(view) {
         <div class="order-head">
           <div class="row" style="gap:var(--space-3);flex-wrap:nowrap">
             ${m ? logo(m) : ''}
-            <div><b>${esc(o.merchant_name)}</b><div class="muted small">${esc(o.code)} · ${when(o.created_at)} · ${esc(label(o.fulfillment))}</div></div>
+            <div><b>${esc(o.merchant_name)}</b><div class="muted small">${esc(o.code)} · ${when(o.created_at)} · ${esc(label(o.fulfillment))}${o.delivery_area ? ` to ${esc(o.delivery_area)}` : ''}${o.schedule_at ? ` · for ${esc(o.schedule_at.replace('T', ' '))}` : ''}</div></div>
           </div>
           <div class="row" style="gap:var(--space-2)">${pill(o.status)} ${pill(o.payment_status)}</div>
         </div>
         ${tracker(o)}
         <div class="small">${o.items.map((i) => `${i.qty} × ${esc(i.name)}`).join(' · ')}</div>
         ${needsRef ? `<form class="pay-box" data-pay="${esc(o.code)}">
-            <b class="small">${o.payment_status === 'rejected' ? 'Your payment was not confirmed. Send a new reference number.' : `Pay ${peso(o.total)} with ${esc(label(o.payment_method))}, then send the reference number.`}</b>
+            <b class="small">${o.payment_status === 'rejected' ? 'Your payment was not confirmed. Send a new reference number.' : `Pay ${peso(o.total)} with ${esc(o.payment_channel || label(o.payment_method))}, then send the reference number.`}</b>
             ${o.payment_info ? `<span class="small">Pay to: ${esc(o.payment_info)}</span>` : ''}
             <div class="send"><input name="payment_ref" placeholder="Reference number" required inputmode="numeric">
-              <input type="hidden" name="payment_method" value="${esc(o.payment_method)}">
+              <input type="hidden" name="payment_method" value="${o.payment_channel === 'Maya' ? 'maya' : esc(o.payment_method)}">
               <button class="btn small" type="submit">Send</button></div></form>` : ''}
         <div class="row between">
           <div class="row" style="gap:var(--space-2)">

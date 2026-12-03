@@ -6,7 +6,7 @@ compatibility_date = "2026-11-01"
 [assets]
 directory = "./public"
 binding = "ASSETS"
-run_worker_first = ["/api/*"]
+run_worker_first = ["/api/*", "/media/*"]
 
 # D1 database already created in your Cloudflare account (APAC)
 [[d1_databases]]
@@ -16,3 +16,8 @@ database_id = "f1111b18-0fd7-4280-ad1f-e9eec4817cfa"
 
 [observability]
 enabled = true
+
+# Uploaded menu and shop photos (KV). If R2 is enabled later, add an [[r2_buckets]] binding named MEDIA and new uploads go there.
+[[kv_namespaces]]
+binding = "MEDIA_KV"
+id = "290b071c9f714fb5becc90c9f5558545"

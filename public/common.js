@@ -87,6 +87,7 @@ export function printChecklist(order) {
     <hr>
     <div>${esc(order.customer_name)}</div>
     <div>${esc(order.customer_contact)}</div>
+    ${order.delivery_area ? `<div>Area: ${esc(order.delivery_area)}</div>` : ''}
     ${order.address ? `<div>${esc(order.address)}</div>` : ''}
     <hr>
     ${order.items.map((i) => `<div class="it"><span>[${i.checked ? 'x' : ' '}]</span><span>${i.qty} x ${esc(i.name)}</span><span>${peso(i.price * i.qty)}</span></div>`).join('')}
@@ -94,7 +95,7 @@ export function printChecklist(order) {
     <div class="it"><span>Subtotal</span><span>${peso(order.subtotal)}</span></div>
     ${order.delivery_fee ? `<div class="it"><span>Delivery</span><span>${peso(order.delivery_fee)}</span></div>` : ''}
     <div class="it"><b>TOTAL</b><span><b>${peso(order.total)}</b></span></div>
-    <div>Pay: ${esc(label(order.payment_method))} (${esc(label(order.payment_status))})</div>
+    <div>Pay: ${esc(order.payment_channel || label(order.payment_method))} (${esc(label(order.payment_status))})</div>
     ${order.payment_ref ? `<div>Ref: ${esc(order.payment_ref)}</div>` : ''}
     ${order.notes ? `<hr><div>Note: ${esc(order.notes)}</div>` : ''}
     <hr>
