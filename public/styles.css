@@ -21,21 +21,23 @@
   --leaf-soft: #DFF2E6;
   --amber: #8A5A00;
   --amber-soft: #FFF0C7;
-  --bistro: #157F8C;
+  --bistro: #D62865;
   --on-bistro: #FFFFFF;
-  --bistro-strong: #0F6A75;
-  --bistro-soft: #D6EEF0;
-  --bistro-gold: #E9A21B;
+  --bistro-strong: #B81F57;
+  --bistro-soft: #D5FFF1;
+  --bistro-ink: #4A3838;
+  --on-bistro-ink: #FFFFFF;
   --pastry: #0E5A48;
   --on-pastry: #FFFFFF;
   --pastry-orange: #F07A1F;
   --pastry-soft: #F3E9DC;
   --scrim: rgba(28, 16, 6, .55);
-  /* Belle & Bloom: provisional rose accent (design system lists it as "later") */
-  --rose: #A8355A;
-  --on-rose: #FFFFFF;
-  --rose-strong: #962D50;
-  --rose-soft: #FBE3EA;
+  --blooms: #3A4E25;
+  --on-blooms: #FFFFFF;
+  --blooms-strong: #3A4E25;
+  --blooms-pink: #DFACB1;
+  --blooms-soft: #F7E3E6;
+  --blooms-leaf: #7F9D6A;
 
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-serif: "DM Serif Display", Georgia, serif;
@@ -76,20 +78,23 @@
     --leaf-soft: #1E3A2A;
     --amber: #F2C14E;
     --amber-soft: #3D3016;
-    --bistro: #4FC3CF;
-    --on-bistro: #062327;
-    --bistro-strong: #7FD8E1;
-    --bistro-soft: #173A3E;
-    --bistro-gold: #F2B544;
+    --bistro: #F48FB1;
+    --on-bistro: #2A0A16;
+    --bistro-strong: #F7A8C4;
+    --bistro-soft: #173A35;
+    --bistro-ink: #EADCDC;
+    --on-bistro-ink: #2A1708;
     --pastry: #5FC2A4;
     --on-pastry: #062A21;
     --pastry-orange: #F59A4E;
     --pastry-soft: #2E2A22;
     --scrim: rgba(0, 0, 0, .6);
-    --rose: #F28BA8;
-    --on-rose: #2A0A16;
-    --rose-strong: #F7A8BE;
-    --rose-soft: #3E1F28;
+    --blooms: #A9C98E;
+    --on-blooms: #14200A;
+    --blooms-strong: #B9D69E;
+    --blooms-pink: #E7B9BE;
+    --blooms-soft: #3A2A2C;
+    --blooms-leaf: #8FAE7A;
     --shadow-card: 0 6px 20px rgba(0, 0, 0, .25);
     --shadow-float: 0 12px 32px rgba(0, 0, 0, .4);
   }
@@ -107,8 +112,8 @@
   --font-display: var(--font-serif); --display-weight: 400;
 }
 [data-theme="flowers"] {
-  --accent: var(--rose); --on-accent: var(--on-rose); --accent-soft: var(--rose-soft);
-  --accent-strong: var(--rose-strong); --action: var(--rose); --on-action: var(--on-rose);
+  --accent: var(--blooms); --on-accent: var(--on-blooms); --accent-soft: var(--blooms-soft);
+  --accent-strong: var(--blooms-strong); --action: var(--blooms-pink); --on-action: var(--on-brand);
 }
 
 /* ---------------------------------------------------------------- base */
@@ -225,7 +230,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: var(--space-3) 0; }
 .btn.lg { height: 52px; }
 .btn.block { width: 100%; }
 .btn.ghost, .btn.quiet { background: var(--surface-raised); color: var(--ink); border: 1px solid var(--line-strong); }
-.btn.gold { background: var(--bistro-gold); color: var(--on-brand); }
+.btn.alt { background: var(--bistro-ink); color: var(--on-bistro-ink); }
 .btn.small { height: 36px; padding: 0 var(--space-4); font-size: 14px; }
 .btn.ok { background: var(--leaf); color: var(--surface-raised); }
 .btn.bad { background: var(--berry); color: var(--on-berry); }
@@ -529,7 +534,7 @@ details > summary { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
 /* merchant logos (round badges like Jainin's Cafe) */
-.logo-badge.img { border-radius: 50%; background: transparent; }
+.logo-badge.img { border-radius: 50%; background: var(--surface-raised); box-shadow: 0 0 0 3px var(--surface-raised), var(--shadow-float); }
 .logo-badge.img img { object-fit: contain; }
 .mark { flex: none; width: auto; border-radius: 50%; object-fit: contain; vertical-align: middle; }
 .store-cover .logo-badge.img { width: 68px; height: 68px; bottom: -30px; }

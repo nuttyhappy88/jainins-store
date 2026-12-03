@@ -5,7 +5,7 @@ INSERT INTO merchants (slug, name, brand, location, kind, delivery_fee, payment_
  ('cakes-pangi',    'Jainin''s Cakes & Pastries – Pangi',    'Jainin''s Cakes & Pastries', 'Pangi',    'shop',    50, 'GCash: (set in dashboard)'),
  ('cakes-larena',   'Jainin''s Cakes & Pastries – Larena',   'Jainin''s Cakes & Pastries', 'Larena',   'shop',    50, 'GCash: (set in dashboard)'),
  ('bistro',         'Jainin''s Bistro',                      'Jainin''s Bistro',           'Siquijor', 'bistro',  80, 'GCash: (set in dashboard)'),
- ('belle-bloom',    'Belle & Bloom Flowershop',              'Belle & Bloom',              'Siquijor', 'flowers', 60, 'GCash: (set in dashboard)');
+ ('belle-bloom',    'Belle & Blooms Flower Shop',            'Belle & Blooms',              'Siquijor', 'flowers', 60, 'GCash: (set in dashboard)');
 
 -- Shared cafe menu (shows at both cafe branches) — attached to merchant 1, brand_shared = 1
 INSERT INTO products (merchant_id, brand_shared, name, category, price, description) VALUES
@@ -37,3 +37,4 @@ UPDATE merchants SET tagline = 'Bouquets and arrangements for every occasion', h
 UPDATE merchants SET logo_url = '/brand/jainins-cafe-256.png' WHERE slug IN ('cafe-siquijor', 'cafe-sanjuan');
 UPDATE merchants SET logo_url = '/brand/jainins-cakes-256.png' WHERE slug IN ('cakes-pangi', 'cakes-larena');
 UPDATE merchants SET logo_url = '/brand/jainins-bistro-256.png' WHERE slug = 'bistro';
+UPDATE merchants SET logo_url = '/brand/belle-blooms-256.png', name = 'Belle & Blooms Flower Shop', brand = 'Belle & Blooms' WHERE slug = 'belle-bloom';

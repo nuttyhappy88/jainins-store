@@ -181,7 +181,7 @@ function renderHome(view) {
 
     ${bistro ? `<section class="promo" data-theme="bistro">
       <div><h2>Planning a party?</h2><p>Buffet at Jainin's Bistro: ₱450 per person, minimum 30 guests, book at least 3 days ahead.</p></div>
-      <a class="btn gold" href="#/reserve">${icon('calendar', 18)} Book the Bistro</a>
+      <a class="btn alt" href="#/reserve">${icon('calendar', 18)} Book the Bistro</a>
     </section>` : ''}
 
     <section class="section">
@@ -249,7 +249,7 @@ function renderStore(view, id) {
     ${m.is_open ? '' : `<div class="panel warn" style="margin-bottom:var(--space-4)"><b>Not taking online orders right now.</b> You can still browse the menu or send ${esc(m.name)} a message.</div>`}
     ${m.kind === 'bistro' ? `<div class="panel row between" style="margin-bottom:var(--space-4)">
       <div><b>Book the Bistro for your event</b><p class="muted small">Buffet ₱450 per person · minimum 30 guests · at least 3 days ahead</p></div>
-      <a class="btn gold" href="#/reserve">${icon('calendar', 18)} Reserve</a></div>` : ''}
+      <a class="btn alt" href="#/reserve">${icon('calendar', 18)} Reserve</a></div>` : ''}
 
     <div class="menu-bar">
       <label class="search" aria-label="Search this shop">${icon('search', 20)}<input id="store-search" type="search" placeholder="Search ${esc(m.name)}"></label>
