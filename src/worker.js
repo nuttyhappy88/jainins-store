@@ -153,13 +153,29 @@ async function loadCatalog(env, includeUnavailable = false) {
     `SELECT * FROM products ${includeUnavailable ? '' : 'WHERE available = 1'} ORDER BY category, name`
   ).all()).results;
   const byId = new Map(merchants.map((m) => [m.id, m]));
+  // extra shops an item is sold at, across brands (e.g. specialty cakes at every shop but the flower shop)
+  const outlets = new Map();
+  for (const o of (await env.DB.prepare('SELECT product_id, merchant_id FROM product_outlets').all()).results) {
+    if (!outlets.has(o.product_id)) outlets.set(o.product_id, []);
+    outlets.get(o.product_id).push(o.merchant_id);
+  }
   for (const p of products) {
     const owner = byId.get(p.merchant_id);
-    p.merchant_ids = p.brand_shared && owner
+    const ids = new Set(p.brand_shared && owner
       ? merchants.filter((m) => m.brand === owner.brand).map((m) => m.id)
-      : [p.merchant_id];
+      : [p.merchant_id]);
+    for (const mid of outlets.get(p.id) || []) if (byId.has(mid)) ids.add(mid);
+    p.merchant_ids = merchants.map((m) => m.id).filter((id) => ids.has(id));
+    p.outlet_ids = outlets.get(p.id) || [];
   }
   return { merchants, products };
+}
+
+async function saveOutlets(env, productId, ownerId, list) {
+  const ids = [...new Set((Array.isArray(list) ? list : []).map(int).filter((x) => x && x !== ownerId))];
+  const stmts = [env.DB.prepare('DELETE FROM product_outlets WHERE product_id = ?').bind(productId)];
+  for (const mid of ids) stmts.push(env.DB.prepare('INSERT INTO product_outlets (product_id, merchant_id) SELECT ?, id FROM merchants WHERE id = ?').bind(productId, mid));
+  await env.DB.batch(stmts);
 }
 
 // Validates items and groups them per merchant with server-side prices
@@ -549,6 +565,7 @@ async function route(request, env, url) {
        VALUES (?,?,?,?,?,?,?,?) RETURNING id`
     ).bind(merchantId, b.brand_shared ? 1 : 0, name, str(b.description, 500) || null, str(b.category, 60) || null,
       money(price), str(b.image_url, 500) || null, b.available === false ? 0 : 1).first();
+    if (s.role === 'admin' && b.outlet_ids !== undefined) await saveOutlets(env, row.id, merchantId, b.outlet_ids);
     return json({ ok: true, id: row.id });
   }
 
@@ -566,6 +583,10 @@ async function route(request, env, url) {
       b.image_url !== undefined ? str(b.image_url, 500) : pr.image_url,
       b.available === undefined ? pr.available : (b.available ? 1 : 0),
       b.brand_shared === undefined ? pr.brand_shared : (b.brand_shared ? 1 : 0), pr.id).run();
+    if (b.outlet_ids !== undefined) {
+      if (s.role !== 'admin') fail(403, 'Only admin can choose which other shops sell an item');
+      await saveOutlets(env, pr.id, pr.merchant_id, b.outlet_ids);
+    }
     return json({ ok: true });
   }
 

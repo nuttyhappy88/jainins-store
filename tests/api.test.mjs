@@ -138,4 +138,22 @@ const sj = r.merchants.find((m) => m.id === 2);
 assert.equal(sj.tagline, 'Beachside coffee'); assert.equal(sj.cover_url, 'https://x.test/a.jpg'); assert.equal(sj.delivery_fee, 50);
 assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { logo_url: '//evil.test/x.png' })).status, 400);
 assert.equal((await cafe2('PUT', '/api/staff/merchants/2', { logo_url: '/brand/jainins-cafe-256.png' })).ok, true);
+
+// specialty cakes: every shop but the flower shop
+r = await cust('GET', '/api/catalog');
+const sc = r.products.filter((p) => p.category === 'Specialty Cakes');
+assert.equal(sc.length, 17);
+assert.ok(sc.every((p) => p.image_url && p.image_url.startsWith('/menu/')));
+assert.deepEqual(sc[0].merchant_ids, [1, 2, 3, 4, 5]);
+assert.ok(!r.products.some((p) => p.name === 'Chocolate Moist Cake (8")'), 'sample cake hidden');
+const ube = sc.find((p) => p.name === 'Ube Cake');
+assert.equal(ube.price, 700);
+r = await cust('POST', '/api/checkout', { items: [{ product_id: ube.id, merchant_id: 5, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch' });
+assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.orders[0].total, 700);
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: ube.id, merchant_id: 6, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch' })).status, 400);
+assert.equal((await cafe2('PUT', `/api/staff/products/${ube.id}`, { price: 1 })).status, 403, 'cafe cannot edit cake');
+assert.ok((await cafe2('GET', '/api/staff/products')).products.some((p) => p.id === ube.id), 'cafe sees cake in its menu');
+assert.equal((await admin('PUT', `/api/staff/products/${ube.id}`, { outlet_ids: [1] })).ok, true);
+r = await cust('GET', '/api/catalog');
+assert.deepEqual(r.products.find((p) => p.id === ube.id).merchant_ids, [1, 3, 4]);
 console.log('ALL TESTS PASSED');

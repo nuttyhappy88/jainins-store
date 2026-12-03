@@ -112,9 +112,11 @@ function greeting() {
 function productCard(p, storeId) {
   const sellers = p.merchant_ids.map(merchant).filter(Boolean);
   const fixed = storeId || (sellers.length === 1 ? sellers[0].id : null);
-  const seller = merchant(fixed || sellers[0].id);
-  const onlyHere = !p.brand_shared && sisters(seller).length > 1;
-  const from = storeId ? '' : fixed ? seller.name : `${seller.brand} · ${sellers.map((s) => s.location).join(', ')}`;
+  const seller = merchant(fixed || p.merchant_id) || sellers[0];
+  const onlyHere = !p.brand_shared && !p.outlet_ids?.length && sisters(seller).length > 1;
+  const manyBrands = new Set(sellers.map((s) => s.brand)).size > 1;
+  const from = storeId ? '' : fixed ? seller.name
+    : manyBrands ? `At ${sellers.length} Jainin's shops` : `${seller.brand} · ${sellers.map((s) => s.location).join(', ')}`;
   const canAdd = !fixed || seller.is_open;
   return `<article class="product" data-theme="${themeOf(seller)}" data-view="${p.id}" data-merchant="${fixed || ''}" tabindex="0" aria-label="${esc(p.name)}, ${peso(p.price)}">
     ${onlyHere ? `<span class="pill dark">Only at ${esc(seller.location)}</span>` : ''}
@@ -195,7 +197,8 @@ function renderHome(view) {
 
   const draw = () => {
     const q = state.search.toLowerCase();
-    const list = products.filter((p) => matches(p, q) && (!state.cat || p.category === state.cat));
+    const list = products.filter((p) => matches(p, q) && (!state.cat || p.category === state.cat))
+      .sort((a, b) => (b.image_url ? 1 : 0) - (a.image_url ? 1 : 0)); // items with photos first
     const box = $('#products');
     box.innerHTML = list.length ? list.map((p) => productCard(p, null)).join('')
       : `<div class="empty" style="grid-column:1/-1">${icon('search', 32)}<p>Nothing matches “${esc(state.search)}”.</p></div>`;
@@ -332,7 +335,7 @@ function openProduct(pid, mid) {
       ${p.description ? `<p class="muted">${esc(p.description)}</p>` : ''}
       <div><label>Order from</label>
         <div class="opts">${sellers.map((s) => `<label class="opt"><input type="radio" name="pv-branch" value="${s.id}" ${s.id === chosen ? 'checked' : ''} ${s.is_open ? '' : 'disabled'}>
-          <span>${esc(sellers.length > 1 ? s.location : s.name)}${s.is_open ? '' : ' <small>closed</small>'}</span></label>`).join('')}</div></div>
+          <span>${esc(sellers.length > 1 && new Set(sellers.map((x) => x.brand)).size === 1 ? s.location : s.name)}${s.is_open ? '' : ' <small>closed</small>'}</span></label>`).join('')}</div></div>
       <div class="row between"><span class="muted">Quantity</span>
         <div class="stepper"><button type="button" id="pv-dec" aria-label="One less">${icon('minus', 18)}</button><span id="pv-q" aria-live="polite">1</span><button type="button" class="plus" id="pv-inc" aria-label="One more">${icon('plus', 18)}</button></div></div>
       <a class="small" href="#/store/${chosen}" id="pv-store">Visit ${esc(seller.name)} ${icon('right', 14)}</a>

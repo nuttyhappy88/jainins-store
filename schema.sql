@@ -9,6 +9,7 @@ DROP TABLE IF EXISTS checkouts;
 DROP TABLE IF EXISTS sessions;
 DROP TABLE IF EXISTS staff;
 DROP TABLE IF EXISTS customers;
+DROP TABLE IF EXISTS product_outlets;
 DROP TABLE IF EXISTS products;
 DROP TABLE IF EXISTS merchants;
 
@@ -45,6 +46,13 @@ CREATE TABLE products (
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX idx_products_merchant ON products(merchant_id);
+
+-- Extra shops (any brand) that also sell a product, e.g. specialty cakes at every shop but the flower shop
+CREATE TABLE product_outlets (
+  product_id  INTEGER NOT NULL REFERENCES products(id),
+  merchant_id INTEGER NOT NULL REFERENCES merchants(id),
+  PRIMARY KEY (product_id, merchant_id)
+);
 
 -- One account works across all merchants
 CREATE TABLE customers (

@@ -217,7 +217,7 @@ async function renderProducts(view) {
       <thead><tr><th>Item</th><th>Store</th><th>Price</th><th>Shown</th><th></th></tr></thead>
       <tbody>${products.map((p) => `<tr>
         <td><b>${esc(p.name)}</b><div class="muted small">${esc(p.category || '')}</div></td>
-        <td class="small">${esc(merchantName(p.merchant_id))}${p.brand_shared ? ' <span class="pill">shared</span>' : ''}</td>
+        <td class="small">${esc(merchantName(p.merchant_id))}${p.brand_shared ? ' <span class="pill">shared</span>' : ''}${p.outlet_ids?.length ? ` <span class="pill go">+${p.outlet_ids.length} other shops</span>` : ''}</td>
         <td>${peso(p.price)}</td>
         <td>${mine(p) ? `<input type="checkbox" data-avail="${p.id}" ${p.available ? 'checked' : ''} style="width:auto">` : (p.available ? 'Yes' : 'No')}</td>
         <td>${mine(p) ? `<button class="btn ghost small" data-edit="${p.id}">Edit</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
@@ -234,10 +234,15 @@ async function renderProducts(view) {
       <div class="field"><label>Description</label><input name="description" value="${esc(p.description || '')}"></div>
       <div class="field"><label>Photo URL (optional)</label><input name="image_url" value="${esc(p.image_url || '')}" placeholder="https://…"></div>
       <label style="font-weight:400"><input type="checkbox" name="brand_shared" ${p.brand_shared ? 'checked' : ''} style="width:auto"> Shared across all branches of this brand</label>
+      ${isAdmin() ? `<div class="field" style="margin-top:.75rem"><label>Also sold at (other shops)</label>
+        <div class="row" style="gap:.25rem 1rem">${S.merchants.filter((m) => m.id !== p.merchant_id).map((m) => `<label style="font-weight:400;margin:0"><input type="checkbox" name="outlet" value="${m.id}" ${(p.outlet_ids || []).includes(m.id) ? 'checked' : ''} style="width:auto"> ${esc(m.name)}</label>`).join('')}</div>
+        <p class="muted small">For items like specialty cakes that every shop sells. Only the owning shop and admin can edit the item.</p></div>` : ''}
       <div class="row" style="margin-top:.75rem"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button" id="pf-cancel">Cancel</button></div></form>`;
     $('#pf-cancel').onclick = () => { $('#form-slot').innerHTML = ''; };
     onSubmit($('#pf'), async (d) => {
       const bodyData = { ...d, brand_shared: !!d.brand_shared, price: Number(d.price), merchant_id: Number(d.merchant_id) || undefined };
+      delete bodyData.outlet;
+      if (isAdmin()) bodyData.outlet_ids = $$('input[name=outlet]:checked', $('#pf')).map((c) => Number(c.value));
       if (p.id) await api(`/api/staff/products/${p.id}`, { method: 'PUT', body: bodyData });
       else await api('/api/staff/products', { body: bodyData });
       toast('Saved'); renderProducts(view);
