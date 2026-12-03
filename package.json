@@ -1,0 +1,7 @@
+{
+  "name": "jainins-store",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy", "dev": "wrangler dev", "test": "node --no-warnings tests/api.test.mjs" },
+  "devDependencies": { "wrangler": "^4" }
+}

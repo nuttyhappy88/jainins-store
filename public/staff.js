@@ -1,0 +1,369 @@
+import { $, $$, esc, peso, when, pill, label, api, toast, onSubmit, printChecklist } from './common.js';
+
+const S = { me: null, merchants: [], orderFilter: 'open', merchantFilter: '', q: '' };
+const isAdmin = () => S.me?.role === 'admin';
+const merchantName = (id) => S.merchants.find((m) => m.id === id)?.name || '—';
+const NEXT = { pending: 'confirmed', confirmed: 'preparing', preparing: 'dispatched', dispatched: 'delivered', delivered: 'completed' };
+
+async function boot() {
+  S.me = (await api('/api/staff/me')).staff;
+  if (!S.me) return renderLogin();
+  S.merchants = (await api('/api/catalog')).merchants;
+  $('#who').textContent = `${S.me.name} · ${S.me.role === 'merchant' ? S.me.merchant?.name : label(S.me.role)}`;
+  $('#staff-nav').classList.remove('hidden');
+  $$('[data-role]').forEach((a) => a.classList.toggle('hidden', !a.dataset.role.split(' ').includes(S.me.role)));
+  $('#logout').onclick = async () => { await api('/api/staff/logout', { method: 'POST' }); location.reload(); };
+  window.addEventListener('hashchange', render);
+  if (S.me.must_change) toast('Please change your temporary password in Settings.');
+  render();
+  pollUnread(); setInterval(pollUnread, 30000);
+}
+
+async function pollUnread() {
+  try {
+    const { threads } = await api('/api/staff/threads');
+    const n = threads.reduce((s, t) => s + (t.unread || 0), 0);
+    const b = $('#unread'); b.textContent = n; b.classList.toggle('hidden', !n);
+  } catch { /* ignore */ }
+}
+
+function render() {
+  const [, page, a, b] = (location.hash.slice(1) || '/').split('/');
+  $$('[data-nav]').forEach((x) => x.classList.toggle('active', x.dataset.nav === (page || '')));
+  const view = $('#view');
+  const run = {
+    '': () => (S.me.role === 'assistant' ? renderInbox(view) : renderOrders(view)),
+    order: () => renderOrder(view, a), new: () => renderNewOrder(view), products: () => renderProducts(view),
+    inbox: () => renderInbox(view, a, b), reservations: () => renderReservations(view),
+    users: () => renderUsers(view), settings: () => renderSettings(view),
+  }[page || ''];
+  Promise.resolve(run ? run() : renderOrders(view)).catch((e) => { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; });
+}
+
+// ---------------------------------------------------------------- login / setup
+function renderLogin() {
+  $('#view').innerHTML = `
+    <div class="grid wide" style="max-width:820px;margin:2rem auto">
+      <form class="card" id="login"><h2>Staff log in</h2>
+        <div class="field"><label>Username</label><input name="username" required autocomplete="username"></div>
+        <div class="field"><label>Password</label><input type="password" name="password" required autocomplete="current-password"></div>
+        <button class="btn" type="submit">Log in</button></form>
+      <details class="card"><summary><b>First-time setup</b></summary>
+        <form id="setup" style="margin-top:.75rem">
+          <p class="muted small">Creates the owner/admin account. Works only once, with the setup key you saved in Cloudflare.</p>
+          <div class="field"><label>Setup key</label><input name="key" required></div>
+          <div class="field"><label>Your name</label><input name="name"></div>
+          <div class="field"><label>Admin username</label><input name="username" required></div>
+          <div class="field"><label>Password (8+)</label><input type="password" name="password" minlength="8" required></div>
+          <button class="btn" type="submit">Create admin</button></form></details>
+    </div>`;
+  onSubmit($('#login'), async (d) => { await api('/api/staff/login', { body: d }); location.reload(); });
+  onSubmit($('#setup'), async (d) => {
+    await api('/api/setup', { body: d });
+    await api('/api/staff/login', { body: { username: d.username, password: d.password } });
+    location.reload();
+  });
+}
+
+// ---------------------------------------------------------------- orders
+async function renderOrders(view) {
+  const qs = new URLSearchParams();
+  if (S.orderFilter === 'verify') qs.set('payment', 'pending_verification'); else if (S.orderFilter) qs.set('status', S.orderFilter);
+  if (S.merchantFilter) qs.set('merchant_id', S.merchantFilter);
+  if (S.q) qs.set('q', S.q);
+  const [{ orders }, { summary }] = await Promise.all([api('/api/staff/orders?' + qs), api('/api/staff/summary')]);
+  const filters = [['open', 'Open'], ['pending', 'New'], ['verify', 'Payment to verify'], ['preparing', 'Preparing'], ['dispatched', 'Dispatched'], ['', 'All']];
+  view.innerHTML = `
+    <div class="stats" style="margin-bottom:1rem">
+      <div class="card stat"><span class="muted small">New orders</span><b>${summary.pending || 0}</b></div>
+      <div class="card stat"><span class="muted small">In progress</span><b>${summary.in_progress || 0}</b></div>
+      <div class="card stat"><span class="muted small">Out for delivery</span><b>${summary.dispatched || 0}</b></div>
+      <div class="card stat"><span class="muted small">Payments to verify</span><b>${summary.to_verify || 0}</b></div>
+      <div class="card stat"><span class="muted small">Sales today</span><b>${peso(summary.sales_today)}</b></div>
+    </div>
+    <div class="row between" style="margin-bottom:.75rem">
+      <div class="chips">${filters.map(([k, t]) => `<button class="chip ${S.orderFilter === k ? 'on' : ''}" data-f="${k}">${t}</button>`).join('')}</div>
+      <div class="row">
+        ${isAdmin() ? `<select id="mf" style="width:auto"><option value="">All branches</option>${S.merchants.map((m) => `<option value="${m.id}" ${String(m.id) === S.merchantFilter ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
+        <input id="q" placeholder="Search code / name" value="${esc(S.q)}" style="width:180px">
+        <button class="btn ghost small" id="refresh">Refresh</button>
+      </div>
+    </div>
+    <div class="card" style="padding:0;overflow-x:auto"><table>
+      <thead><tr><th>Order</th>${isAdmin() ? '<th>Branch</th>' : ''}<th>Customer</th><th>Type</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead>
+      <tbody>${orders.map((o) => `<tr class="click" data-id="${o.id}">
+        <td><b>${esc(o.code)}</b><div class="muted small">${when(o.created_at)}</div></td>
+        ${isAdmin() ? `<td class="small">${esc(o.merchant_name)}</td>` : ''}
+        <td>${esc(o.customer_name)}<div class="muted small">${esc(o.customer_contact)}</div></td>
+        <td class="small">${esc(o.fulfillment)}${o.schedule_at ? `<div class="muted">${esc(o.schedule_at.replace('T', ' '))}</div>` : ''}</td>
+        <td class="price">${peso(o.total)}</td>
+        <td>${pill(o.payment_status)}<div class="muted small">${esc(label(o.payment_method))}</div></td>
+        <td>${pill(o.status)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">No orders here.</td></tr>`}</tbody>
+    </table></div>`;
+  $$('[data-f]', view).forEach((b) => b.onclick = () => { S.orderFilter = b.dataset.f; renderOrders(view); });
+  $$('tr[data-id]', view).forEach((tr) => tr.onclick = () => { location.hash = `#/order/${tr.dataset.id}`; });
+  const mf = $('#mf'); if (mf) mf.onchange = () => { S.merchantFilter = mf.value; renderOrders(view); };
+  $('#q').onchange = (e) => { S.q = e.target.value.trim(); renderOrders(view); };
+  $('#refresh').onclick = () => renderOrders(view);
+}
+
+async function renderOrder(view, id) {
+  const { order: o } = await api(`/api/staff/orders/${id}`);
+  const next = NEXT[o.status];
+  view.innerHTML = `
+    <a href="#/" class="small">← Orders</a>
+    <div class="grid wide" style="margin-top:.5rem">
+      <div class="card stack">
+        <div class="row between"><h1>${esc(o.code)}</h1><div class="row">${pill(o.status)} ${pill(o.payment_status)}</div></div>
+        <div class="muted small">${esc(o.merchant_name)} · placed ${when(o.created_at)}${o.placed_by_staff ? ' by admin' : ''}${o.dispatched_at ? ` · dispatched ${when(o.dispatched_at)}` : ''}</div>
+        <div><b>${esc(o.customer_name)}</b> · ${esc(o.customer_contact)}</div>
+        <div>${esc(label(o.fulfillment))}${o.address ? ': ' + esc(o.address) : ''}${o.schedule_at ? `<br><span class="muted small">Wanted: ${esc(o.schedule_at.replace('T', ' '))}</span>` : ''}</div>
+        ${o.notes ? `<div class="card" style="background:#fffbeb">📝 ${esc(o.notes)}</div>` : ''}
+        <h3>Dispatch checklist</h3>
+        <div>${o.items.map((i) => `<label class="line" style="font-weight:400;cursor:pointer">
+            <span><input type="checkbox" data-item="${i.id}" ${i.checked ? 'checked' : ''} style="width:auto;margin-right:.5rem">${i.qty} × ${esc(i.name)}</span><span></span><span class="right">${peso(i.price * i.qty)}</span></label>`).join('')}</div>
+        <div class="row between small"><span>Subtotal</span><span>${peso(o.subtotal)}</span></div>
+        ${o.delivery_fee ? `<div class="row between small"><span>Delivery</span><span>${peso(o.delivery_fee)}</span></div>` : ''}
+        <div class="row between"><b>Total</b><b class="price">${peso(o.total)}</b></div>
+        <button class="btn ghost" id="print">🖨️ Print checklist (58mm thermal)</button>
+      </div>
+      <div class="stack">
+        <div class="card stack"><h3>Order status</h3>
+          ${next && o.status !== 'cancelled' ? `<button class="btn" data-status="${next}">Mark as ${label(next)}</button>` : ''}
+          <select id="status">${['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'].map((s) => `<option ${s === o.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
+          <button class="btn ghost small" id="set-status">Set status</button></div>
+        <div class="card stack"><h3>Payment</h3>
+          <div>${esc(label(o.payment_method))}${o.payment_ref ? ` · Ref <b>${esc(o.payment_ref)}</b>` : ''}</div>
+          <p class="muted small">Check your GCash / bank app for this reference and amount (${peso(o.total)}) before verifying.</p>
+          <div class="row">
+            <button class="btn ok small" data-pay="verified">Verify paid</button>
+            <button class="btn bad small" data-pay="rejected">Reject</button>
+            <button class="btn ghost small" data-pay="unpaid">Mark unpaid</button></div></div>
+        ${isAdmin() ? `<div class="card stack"><h3>Send to another branch</h3>
+          <select id="reassign">${S.merchants.map((m) => `<option value="${m.id}" ${m.id === o.merchant_id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+          <button class="btn ghost small" id="do-reassign">Move order</button></div>` : ''}
+        ${o.customer_id ? `<a class="btn ghost" href="#/inbox/${o.customer_id}/${o.merchant_id}">Message customer</a>` : ''}
+      </div>
+    </div>`;
+
+  const act = async (path, bodyData, msg) => {
+    try { await api(`/api/staff/orders/${o.id}/${path}`, { body: bodyData }); toast(msg); renderOrder(view, id); }
+    catch (e) { toast(e.message, true); }
+  };
+  $$('[data-status]', view).forEach((b) => b.onclick = () => act('status', { status: b.dataset.status }, `Marked ${label(b.dataset.status)}`));
+  $('#set-status').onclick = () => act('status', { status: $('#status').value }, 'Status updated');
+  $$('[data-pay]', view).forEach((b) => b.onclick = () => act('payment', { payment_status: b.dataset.pay }, 'Payment updated'));
+  const ra = $('#do-reassign'); if (ra) ra.onclick = () => act('reassign', { merchant_id: Number($('#reassign').value) }, 'Order moved');
+  $$('[data-item]', view).forEach((cb) => cb.onchange = async () => {
+    try { await api(`/api/staff/orders/${o.id}/items/${cb.dataset.item}/check`, { body: { checked: cb.checked } });
+      o.items.find((i) => i.id === Number(cb.dataset.item)).checked = cb.checked ? 1 : 0; }
+    catch (e) { toast(e.message, true); cb.checked = !cb.checked; }
+  });
+  $('#print').onclick = () => printChecklist(o);
+}
+
+// ---------------------------------------------------------------- admin: new order to a branch
+async function renderNewOrder(view) {
+  const { products } = await api('/api/staff/products');
+  view.innerHTML = `
+    <h1>New order for a branch</h1>
+    <p class="muted">For phone, Facebook or walk-in orders. The order goes straight into the chosen branch's queue.</p>
+    <form class="card stack" id="no" style="max-width:720px">
+      <div class="field"><label>Send to branch</label><select name="merchant_id" id="nb">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>
+      <div class="two"><div class="field"><label>Customer name</label><input name="customer_name" required></div>
+        <div class="field"><label>Contact</label><input name="customer_contact" required></div></div>
+      <div id="items"></div>
+      <div class="two">
+        <div class="field"><label>Fulfillment</label><select name="fulfillment"><option value="pickup">Pick up</option><option value="delivery">Delivery</option></select></div>
+        <div class="field"><label>Payment</label><select name="payment_method"><option value="pay_at_branch">Pay at branch</option><option value="cod">Cash on delivery</option><option value="gcash">GCash</option><option value="bank">Bank</option></select></div></div>
+      <div class="field"><label>Address (for delivery)</label><input name="address"></div>
+      <div class="two"><div class="field"><label>When</label><input type="datetime-local" name="schedule_at"></div>
+        <div class="field"><label>Payment ref (if already paid & checked)</label><input name="payment_ref"></div></div>
+      <div class="field"><label>Notes</label><textarea name="notes" rows="2"></textarea></div>
+      <div class="row between"><b>Total: <span id="nt">₱0</span></b><button class="btn" type="submit">Send order to branch</button></div>
+    </form>`;
+  const qty = {};
+  const drawItems = () => {
+    const mid = Number($('#nb').value);
+    const list = products.filter((p) => p.merchant_ids.includes(mid) && p.available);
+    $('#items').innerHTML = `<label>Items</label>` + (list.map((p) => `<div class="line"><span>${esc(p.name)} <span class="muted small">${peso(p.price)}</span></span><span></span>
+      <input type="number" min="0" value="${qty[p.id] || 0}" data-q="${p.id}" style="width:5rem"></div>`).join('') || '<p class="muted">No items for this branch.</p>');
+    $$('[data-q]').forEach((i) => i.oninput = () => { qty[i.dataset.q] = Number(i.value) || 0; total(); });
+    total();
+  };
+  const total = () => {
+    const mid = Number($('#nb').value);
+    $('#nt').textContent = peso(products.filter((p) => p.merchant_ids.includes(mid)).reduce((s, p) => s + (qty[p.id] || 0) * p.price, 0));
+  };
+  $('#nb').onchange = drawItems; drawItems();
+  onSubmit($('#no'), async (d) => {
+    const mid = Number(d.merchant_id);
+    const items = products.filter((p) => p.merchant_ids.includes(mid) && qty[p.id] > 0).map((p) => ({ product_id: p.id, qty: qty[p.id] }));
+    const r = await api('/api/staff/orders', { body: { ...d, merchant_id: mid, items } });
+    toast(`Order ${r.order.code} sent to ${r.order.merchant}`);
+    location.hash = `#/order/${r.order.id}`;
+  });
+}
+
+// ---------------------------------------------------------------- products
+async function renderProducts(view) {
+  const { products } = await api('/api/staff/products');
+  const mine = (p) => isAdmin() || p.merchant_id === S.me.merchant_id;
+  view.innerHTML = `
+    <div class="row between"><h1>Menu & items</h1><button class="btn" id="add">+ Add item</button></div>
+    <p class="muted small">"Shared" items appear at every branch of the same brand. Items owned by a sister branch can only be edited by that branch or the admin.</p>
+    <div id="form-slot"></div>
+    <div class="card" style="padding:0;overflow-x:auto"><table>
+      <thead><tr><th>Item</th><th>Store</th><th>Price</th><th>Shown</th><th></th></tr></thead>
+      <tbody>${products.map((p) => `<tr>
+        <td><b>${esc(p.name)}</b><div class="muted small">${esc(p.category || '')}</div></td>
+        <td class="small">${esc(merchantName(p.merchant_id))}${p.brand_shared ? ' <span class="pill">shared</span>' : ''}</td>
+        <td>${peso(p.price)}</td>
+        <td>${mine(p) ? `<input type="checkbox" data-avail="${p.id}" ${p.available ? 'checked' : ''} style="width:auto">` : (p.available ? 'Yes' : 'No')}</td>
+        <td>${mine(p) ? `<button class="btn ghost small" data-edit="${p.id}">Edit</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
+
+  const form = (p = {}) => {
+    $('#form-slot').innerHTML = `<form class="card" id="pf" style="margin-bottom:1rem">
+      <h3>${p.id ? 'Edit item' : 'New item'}</h3>
+      <div class="two">
+        <div class="field"><label>Name</label><input name="name" value="${esc(p.name || '')}" required></div>
+        <div class="field"><label>Price (₱)</label><input type="number" step="0.01" min="0" name="price" value="${p.price ?? ''}" required></div>
+        <div class="field"><label>Category</label><input name="category" value="${esc(p.category || '')}"></div>
+        ${isAdmin() && !p.id ? `<div class="field"><label>Store</label><select name="merchant_id">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>` : '<div></div>'}
+      </div>
+      <div class="field"><label>Description</label><input name="description" value="${esc(p.description || '')}"></div>
+      <div class="field"><label>Photo URL (optional)</label><input name="image_url" value="${esc(p.image_url || '')}" placeholder="https://…"></div>
+      <label style="font-weight:400"><input type="checkbox" name="brand_shared" ${p.brand_shared ? 'checked' : ''} style="width:auto"> Shared across all branches of this brand</label>
+      <div class="row" style="margin-top:.75rem"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button" id="pf-cancel">Cancel</button></div></form>`;
+    $('#pf-cancel').onclick = () => { $('#form-slot').innerHTML = ''; };
+    onSubmit($('#pf'), async (d) => {
+      const bodyData = { ...d, brand_shared: !!d.brand_shared, price: Number(d.price), merchant_id: Number(d.merchant_id) || undefined };
+      if (p.id) await api(`/api/staff/products/${p.id}`, { method: 'PUT', body: bodyData });
+      else await api('/api/staff/products', { body: bodyData });
+      toast('Saved'); renderProducts(view);
+    });
+    $('#pf').scrollIntoView({ behavior: 'smooth' });
+  };
+  $('#add').onclick = () => form();
+  $$('[data-edit]', view).forEach((b) => b.onclick = () => form(products.find((p) => p.id === Number(b.dataset.edit))));
+  $$('[data-avail]', view).forEach((cb) => cb.onchange = async () => {
+    try { await api(`/api/staff/products/${cb.dataset.avail}`, { method: 'PUT', body: { available: cb.checked } }); toast(cb.checked ? 'Shown in store' : 'Hidden from store'); }
+    catch (e) { toast(e.message, true); cb.checked = !cb.checked; }
+  });
+}
+
+// ---------------------------------------------------------------- inbox
+async function renderInbox(view, customerId, key) {
+  const { threads } = await api('/api/staff/threads');
+  const active = customerId ? `${customerId}/${key}` : null;
+  view.innerHTML = `
+    <h1>Inbox</h1>
+    <div class="grid wide">
+      <div class="card" style="padding:0">${threads.map((t) => {
+        const k = `${t.customer_id}/${t.merchant_id ?? 'assistant'}`;
+        return `<a href="#/inbox/${k}" class="line" style="display:grid;padding:.7rem 1rem;text-decoration:none;color:inherit;${k === active ? 'background:#fbf3ec' : ''}">
+          <span><b>${esc(t.customer_name)}</b><div class="muted small">${t.merchant_id ? esc(t.merchant_name) : 'Shop Assistant'} · ${when(t.last_at)}</div></span><span></span>
+          <span>${t.unread ? `<span class="badge">${t.unread}</span>` : ''}</span></a>`;
+      }).join('') || '<p class="muted" style="padding:1rem">No messages yet.</p>'}</div>
+      <div id="thread">${active ? '' : '<p class="muted">Choose a conversation.</p>'}</div>
+    </div>`;
+  if (!active) return;
+  const t = threads.find((x) => `${x.customer_id}/${x.merchant_id ?? 'assistant'}` === active);
+  const isAssistantThread = key === 'assistant';
+  $('#thread').innerHTML = `<div class="card stack">
+    <div><b>${esc(t?.customer_name || 'Customer')}</b> <span class="muted small">${esc(t?.mobile || '')} ${esc(t?.email || '')}</span></div>
+    <div class="chat" id="chat"></div>
+    <form class="stack" id="reply">
+      <textarea name="body" rows="2" placeholder="Reply…" required></textarea>
+      ${isAssistantThread ? `<div class="row"><label style="font-weight:400;margin:0">Send as</label>
+        <select name="relay_to_merchant_id" style="width:auto"><option value="">Shop Assistant reply</option>
+        ${S.merchants.map((m) => `<option value="${m.id}">Forward into ${esc(m.name)} thread</option>`).join('')}</select></div>` : ''}
+      <button class="btn" type="submit">Send</button></form></div>`;
+  const draw = (msgs) => {
+    $('#chat').innerHTML = msgs.map((x) => `<div class="bubble ${x.sender === 'staff' ? 'me' : ''}">${esc(x.body)}<small>${x.staff_name ? esc(x.staff_name) + ' · ' : ''}${when(x.created_at)}</small></div>`).join('');
+    $('#chat').scrollTop = 1e9;
+  };
+  draw((await api(`/api/staff/threads/${active}`)).messages);
+  pollUnread();
+  onSubmit($('#reply'), async (d, f) => {
+    if (d.relay_to_merchant_id) {
+      await api(`/api/staff/threads/${active}`, { body: d });
+      toast(`Forwarded to ${merchantName(Number(d.relay_to_merchant_id))}`);
+    } else {
+      draw((await api(`/api/staff/threads/${active}`, { body: { body: d.body } })).messages);
+    }
+    f.reset();
+  });
+}
+
+// ---------------------------------------------------------------- reservations
+async function renderReservations(view) {
+  const { reservations } = await api('/api/staff/reservations');
+  view.innerHTML = `<h1>Bistro reservations</h1>
+    <div class="card" style="padding:0;overflow-x:auto"><table>
+      <thead><tr><th>Code</th><th>Event</th><th>Guest</th><th>Pax</th><th>Total</th><th>Status</th></tr></thead>
+      <tbody>${reservations.map((r) => `<tr>
+        <td><b>${esc(r.code)}</b><div class="muted small">${when(r.created_at)}</div></td>
+        <td>${esc(r.event_date)} ${esc(r.event_time)}${r.notes ? `<div class="muted small">${esc(r.notes)}</div>` : ''}</td>
+        <td>${esc(r.customer_name)}<div class="muted small">${esc(r.mobile || r.email || '')}</div></td>
+        <td>${r.pax}</td><td class="price">${peso(r.total)}</td>
+        <td><select data-r="${r.id}" style="width:auto">${['pending', 'confirmed', 'downpayment_paid', 'completed', 'cancelled'].map((s) => `<option value="${s}" ${s === r.status ? 'selected' : ''}>${label(s)}</option>`).join('')}</select></td></tr>`).join('')
+        || '<tr><td colspan="6" class="muted">No reservations yet.</td></tr>'}</tbody></table></div>`;
+  $$('[data-r]', view).forEach((s) => s.onchange = async () => {
+    try { await api(`/api/staff/reservations/${s.dataset.r}/status`, { body: { status: s.value } }); toast('Updated'); }
+    catch (e) { toast(e.message, true); }
+  });
+}
+
+// ---------------------------------------------------------------- staff accounts
+async function renderUsers(view) {
+  const { users } = await api('/api/staff/users');
+  view.innerHTML = `<h1>Staff accounts</h1>
+    <div class="grid wide">
+      <div class="card" style="padding:0"><table><thead><tr><th>User</th><th>Role</th><th>Branch</th><th></th></tr></thead>
+        <tbody>${users.map((u) => `<tr><td><b>${esc(u.username)}</b><div class="muted small">${esc(u.name)}</div></td><td>${esc(u.role)}</td>
+          <td class="small">${esc(u.merchant_name || (u.role === 'admin' ? 'All' : '—'))}</td>
+          <td>${u.id !== S.me.id ? `<button class="btn ghost small" data-del="${u.id}">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table></div>
+      <form class="card" id="nu"><h3>Add account</h3>
+        <div class="field"><label>Role</label><select name="role" id="role">
+          <option value="merchant">Branch staff (one store only)</option><option value="assistant">Shop assistant (customer messages)</option><option value="admin">Admin (all stores)</option></select></div>
+        <div class="field" id="br"><label>Branch</label><select name="merchant_id">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Name</label><input name="name"></div>
+        <div class="field"><label>Username</label><input name="username" required></div>
+        <div class="field"><label>Temporary password (8+)</label><input name="password" minlength="8" required></div>
+        <button class="btn" type="submit">Create</button></form>
+    </div>`;
+  $('#role').onchange = (e) => $('#br').classList.toggle('hidden', e.target.value !== 'merchant');
+  onSubmit($('#nu'), async (d) => { await api('/api/staff/users', { body: { ...d, merchant_id: Number(d.merchant_id) } }); toast('Account created'); renderUsers(view); });
+  $$('[data-del]', view).forEach((b) => b.onclick = async () => {
+    if (!confirm('Remove this staff account?')) return;
+    try { await api(`/api/staff/users/${b.dataset.del}`, { method: 'DELETE' }); renderUsers(view); } catch (e) { toast(e.message, true); }
+  });
+}
+
+// ---------------------------------------------------------------- settings
+async function renderSettings(view) {
+  S.merchants = (await api('/api/catalog')).merchants;
+  const editable = isAdmin() ? S.merchants : S.merchants.filter((m) => m.id === S.me.merchant_id);
+  view.innerHTML = `<h1>Settings</h1>
+    <div class="grid wide">
+      ${editable.map((m) => `<form class="card" data-m="${m.id}"><h3>${esc(m.name)}</h3>
+        <label style="font-weight:400"><input type="checkbox" name="is_open" ${m.is_open ? 'checked' : ''} style="width:auto"> Accepting online orders</label>
+        <div class="field" style="margin-top:.5rem"><label>Phone</label><input name="phone" value="${esc(m.phone || '')}"></div>
+        <div class="field"><label>Delivery fee (₱)</label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
+        <div class="field"><label>Payment details shown to customers</label><textarea name="payment_info" rows="2" placeholder="GCash 09xx… (Name)">${esc(m.payment_info || '')}</textarea></div>
+        <button class="btn" type="submit">Save</button></form>`).join('')}
+      ${S.me.role === 'assistant' ? '' : ''}
+      <form class="card" id="pw"><h3>Change my password</h3>
+        <div class="field"><label>Current password</label><input type="password" name="current" required></div>
+        <div class="field"><label>New password (8+)</label><input type="password" name="password" minlength="8" required></div>
+        <button class="btn" type="submit">Change password</button></form>
+    </div>`;
+  $$('[data-m]', view).forEach((f) => onSubmit(f, async (d) => {
+    await api(`/api/staff/merchants/${f.dataset.m}`, { method: 'PUT', body: { ...d, is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee) } });
+    toast('Saved');
+  }));
+  onSubmit($('#pw'), async (d, f) => { await api('/api/staff/password', { body: d }); toast('Password changed'); f.reset(); });
+}
+
+boot().catch((e) => { $('#view').innerHTML = `<div class="card">${esc(e.message)}</div>`; });

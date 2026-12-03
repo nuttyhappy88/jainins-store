@@ -1,0 +1,151 @@
+-- Jainin's Online Store — Cloudflare D1 schema
+PRAGMA foreign_keys = ON;
+
+DROP TABLE IF EXISTS reservations;
+DROP TABLE IF EXISTS messages;
+DROP TABLE IF EXISTS order_items;
+DROP TABLE IF EXISTS orders;
+DROP TABLE IF EXISTS checkouts;
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS staff;
+DROP TABLE IF EXISTS customers;
+DROP TABLE IF EXISTS products;
+DROP TABLE IF EXISTS merchants;
+
+-- One row per store/branch (merchant)
+CREATE TABLE merchants (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug          TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  brand         TEXT NOT NULL,            -- e.g. "Jainin's Cafe" (shared menu per brand)
+  location      TEXT NOT NULL,
+  kind          TEXT NOT NULL DEFAULT 'shop', -- shop | bistro | flowers
+  phone         TEXT,
+  payment_info  TEXT,                     -- GCash / bank details shown at checkout
+  is_open       INTEGER NOT NULL DEFAULT 1,
+  delivery_fee  REAL NOT NULL DEFAULT 0
+);
+
+-- brand_shared = 1 → item shows at every branch of the same brand
+-- brand_shared = 0 → unique to merchant_id
+CREATE TABLE products (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  merchant_id   INTEGER NOT NULL REFERENCES merchants(id),
+  brand_shared  INTEGER NOT NULL DEFAULT 0,
+  name          TEXT NOT NULL,
+  description   TEXT,
+  category      TEXT,
+  price         REAL NOT NULL,
+  image_url     TEXT,
+  available     INTEGER NOT NULL DEFAULT 1,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX idx_products_merchant ON products(merchant_id);
+
+-- One account works across all merchants
+CREATE TABLE customers (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  name          TEXT NOT NULL,
+  email         TEXT UNIQUE,
+  mobile        TEXT UNIQUE,
+  location      TEXT NOT NULL,
+  address       TEXT,
+  password_hash TEXT NOT NULL,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Staff: role admin (all stores) | merchant (own branch only) | assistant (shop assistant inbox)
+CREATE TABLE staff (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  username      TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  role          TEXT NOT NULL CHECK (role IN ('admin','merchant','assistant')),
+  merchant_id   INTEGER REFERENCES merchants(id),
+  password_hash TEXT NOT NULL,
+  must_change   INTEGER NOT NULL DEFAULT 1,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE sessions (
+  token         TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL CHECK (kind IN ('customer','staff')),
+  user_id       INTEGER NOT NULL,
+  expires_at    TEXT NOT NULL
+);
+
+-- One checkout can span several merchants; it is split into one order per merchant
+CREATE TABLE checkouts (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id   INTEGER REFERENCES customers(id),
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE orders (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  code            TEXT NOT NULL UNIQUE,
+  checkout_id     INTEGER REFERENCES checkouts(id),
+  customer_id     INTEGER REFERENCES customers(id),
+  merchant_id     INTEGER NOT NULL REFERENCES merchants(id),
+  placed_by_staff INTEGER REFERENCES staff(id),   -- set when admin places/routes an order
+  customer_name   TEXT NOT NULL,
+  customer_contact TEXT NOT NULL,
+  fulfillment     TEXT NOT NULL CHECK (fulfillment IN ('delivery','pickup')),
+  address         TEXT,
+  schedule_at     TEXT,
+  notes           TEXT,
+  payment_method  TEXT NOT NULL CHECK (payment_method IN ('gcash','bank','cod','pay_at_branch')),
+  payment_ref     TEXT,
+  payment_status  TEXT NOT NULL DEFAULT 'unpaid'
+                  CHECK (payment_status IN ('unpaid','pending_verification','verified','rejected')),
+  status          TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending','confirmed','preparing','dispatched','delivered','completed','cancelled')),
+  subtotal        REAL NOT NULL,
+  delivery_fee    REAL NOT NULL DEFAULT 0,
+  total           REAL NOT NULL,
+  dispatched_at   TEXT,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX idx_orders_merchant ON orders(merchant_id, status);
+CREATE INDEX idx_orders_customer ON orders(customer_id);
+
+CREATE TABLE order_items (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id    INTEGER NOT NULL REFERENCES orders(id),
+  product_id  INTEGER REFERENCES products(id),
+  name        TEXT NOT NULL,
+  price       REAL NOT NULL,
+  qty         INTEGER NOT NULL CHECK (qty > 0),
+  checked     INTEGER NOT NULL DEFAULT 0      -- ticked on the dispatch checklist
+);
+
+-- Threads: customer ↔ merchant (merchant_id set) or customer ↔ shop assistant (merchant_id NULL)
+CREATE TABLE messages (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id  INTEGER NOT NULL REFERENCES customers(id),
+  merchant_id  INTEGER REFERENCES merchants(id),
+  sender       TEXT NOT NULL CHECK (sender IN ('customer','staff')),
+  staff_id     INTEGER REFERENCES staff(id),
+  body         TEXT NOT NULL,
+  read_by_staff INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX idx_messages_thread ON messages(customer_id, merchant_id);
+
+-- Jainin's Bistro venue / buffet reservations
+CREATE TABLE reservations (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  code          TEXT NOT NULL UNIQUE,
+  customer_id   INTEGER NOT NULL REFERENCES customers(id),
+  merchant_id   INTEGER NOT NULL REFERENCES merchants(id),
+  event_date    TEXT NOT NULL,
+  event_time    TEXT NOT NULL,
+  pax           INTEGER NOT NULL CHECK (pax >= 30),
+  package       TEXT NOT NULL DEFAULT 'buffet',
+  price_per_pax REAL NOT NULL,
+  total         REAL NOT NULL,
+  notes         TEXT,
+  status        TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending','confirmed','downpayment_paid','completed','cancelled')),
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);

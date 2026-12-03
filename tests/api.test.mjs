@@ -1,0 +1,131 @@
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { makeD1 } from './d1shim.mjs';
+import worker from '../src/worker.js';
+
+const root = new URL('../', import.meta.url);
+const DB = makeD1(readFileSync(new URL('schema.sql', root), 'utf8'), readFileSync(new URL('seed.sql', root), 'utf8'));
+const env = { DB, SETUP_KEY: 'test-key' };
+
+function client() {
+  const jar = {};
+  return async (method, path, body) => {
+    const headers = { 'content-type': 'application/json' };
+    const c = Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
+    if (c) headers.cookie = c;
+    const res = await worker.fetch(new Request('https://x.test' + path, { method, headers, body: body ? JSON.stringify(body) : undefined }), env);
+    const sc = res.headers.get('set-cookie');
+    if (sc) { const [kv] = sc.split(';'); const [k, v] = kv.split('='); jar[k] = v; }
+    const data = await res.json();
+    return { status: res.status, ...data };
+  };
+}
+
+const cust = client(), admin = client(), cafe2 = client(), bistroStaff = client(), asst = client(), cust2 = client();
+let r;
+
+r = await cust('GET', '/api/catalog');
+assert.equal(r.merchants.length, 6);
+const americano = r.products.find((p) => p.name === 'Iced Americano');
+assert.deepEqual(americano.merchant_ids, [1, 2], 'shared cafe item at both branches');
+const special = r.products.find((p) => p.name === 'San Juan Beach Cooler');
+assert.deepEqual(special.merchant_ids, [2]);
+const roses = r.products.find((p) => p.name.startsWith('Dozen Red'));
+
+// setup
+assert.equal((await admin('POST', '/api/setup', { key: 'bad', username: 'a', password: '12345678' })).status, 403);
+assert.equal((await admin('POST', '/api/setup', { key: 'test-key', username: 'owner', password: 'ownerpass1' })).ok, true);
+assert.equal((await admin('POST', '/api/setup', { key: 'test-key', username: 'x', password: 'ownerpass1' })).status, 409);
+assert.equal((await admin('POST', '/api/staff/login', { username: 'owner', password: 'ownerpass1' })).ok, true);
+assert.equal((await admin('POST', '/api/staff/users', { username: 'cafe-sanjuan', role: 'merchant', merchant_id: 2, password: 'branchpass1' })).ok, true);
+assert.equal((await admin('POST', '/api/staff/users', { username: 'bistro', role: 'merchant', merchant_id: 5, password: 'branchpass1' })).ok, true);
+assert.equal((await admin('POST', '/api/staff/users', { username: 'assistant', role: 'assistant', password: 'branchpass1' })).ok, true);
+await cafe2('POST', '/api/staff/login', { username: 'cafe-sanjuan', password: 'branchpass1' });
+await bistroStaff('POST', '/api/staff/login', { username: 'bistro', password: 'branchpass1' });
+await asst('POST', '/api/staff/login', { username: 'assistant', password: 'branchpass1' });
+
+// customer register with mobile, login with 09 format
+assert.equal((await cust('POST', '/api/auth/register', { name: 'Ana', mobile: '0917 123 4567', location: 'Siquijor', password: 'anapass12' })).ok, true);
+assert.equal((await cust2('POST', '/api/auth/login', { login: '09171234567', password: 'anapass12' })).ok, true);
+assert.equal((await cust2('POST', '/api/auth/register', { name: 'Dup', mobile: '+639171234567', location: 'X', password: 'anapass12' })).status, 409);
+r = await cust('GET', '/api/me'); assert.equal(r.user.mobile, '+639171234567'); assert.equal(r.user.password_hash, undefined);
+
+// checkout across 2 merchants + wrong branch
+r = await cust('POST', '/api/checkout', { items: [{ product_id: special.id, merchant_id: 1, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch' });
+assert.equal(r.status, 400);
+r = await cust('POST', '/api/checkout', {
+  items: [{ product_id: americano.id, merchant_id: 2, qty: 2 }, { product_id: special.id, merchant_id: 2, qty: 1 }, { product_id: roses.id, merchant_id: 6, qty: 1, price: 1 }],
+  fulfillment: 'delivery', address: 'Brgy. Poblacion', payment_method: 'gcash', payment_ref: 'GC123',
+});
+assert.equal(r.ok, true, JSON.stringify(r));
+assert.equal(r.orders.length, 2);
+assert.equal(r.orders[0].total, 110 * 2 + 150 + 50);
+assert.equal(r.orders[1].total, 1200 + 60, 'server price, not client');
+const cafeOrder = r.orders[0];
+
+// merchant scoping
+r = await cafe2('GET', '/api/staff/orders?status=open');
+assert.equal(r.orders.length, 1);
+assert.equal(r.orders[0].payment_status, 'pending_verification');
+const oid = r.orders[0].id;
+const flowerId = (await admin('GET', '/api/staff/orders')).orders.find((o) => o.merchant_id === 6).id;
+assert.equal((await cafe2('GET', `/api/staff/orders/${flowerId}`)).status, 404, 'cannot see other branch');
+assert.equal((await cafe2('POST', `/api/staff/orders/${oid}/payment`, { payment_status: 'verified' })).ok, true);
+r = await cafe2('GET', `/api/staff/orders/${oid}`);
+assert.equal(r.order.items.length, 2);
+await cafe2('POST', `/api/staff/orders/${oid}/items/${r.order.items[0].id}/check`, { checked: true });
+r = await cafe2('POST', `/api/staff/orders/${oid}/status`, { status: 'dispatched' });
+assert.ok(r.order.dispatched_at); assert.equal(r.order.items[0].checked, 1);
+assert.equal((await cafe2('POST', `/api/staff/orders/${oid}/reassign`, { merchant_id: 1 })).status, 403);
+
+// admin reassign: special item not sold at branch 1 → refuse
+assert.equal((await admin('POST', `/api/staff/orders/${oid}/reassign`, { merchant_id: 1 })).status, 400);
+// admin places order to San Juan for phone customer
+r = await admin('POST', '/api/staff/orders', { merchant_id: 2, customer_name: 'Walk-in Ben', customer_contact: '0918', items: [{ product_id: americano.id, qty: 3 }], fulfillment: 'pickup', payment_method: 'pay_at_branch' });
+assert.equal(r.ok, true, JSON.stringify(r));
+assert.equal((await cafe2('GET', '/api/staff/orders')).orders.length, 2);
+// admin can move shared-item order to Siquijor branch
+assert.equal((await admin('POST', `/api/staff/orders/${r.order.id}/reassign`, { merchant_id: 1 })).ok, true);
+assert.equal((await cafe2('GET', '/api/staff/orders')).orders.length, 1);
+
+// customer orders + payment ref + cancel rules
+r = await cust('GET', '/api/my/orders'); assert.equal(r.orders.length, 2); assert.ok(r.orders[0].items.length);
+const flowerCode = r.orders.find((o) => o.merchant_id === 6).code;
+assert.equal((await cust('POST', `/api/my/orders/${cafeOrder.code}/cancel`)).status, 400);
+assert.equal((await cust('POST', `/api/my/orders/${flowerCode}/cancel`)).ok, true);
+
+// messages: direct to merchant + via assistant with relay
+await cust('POST', '/api/my/messages/2', { body: 'Is the cooler available?' });
+await cust('POST', '/api/my/messages/assistant', { body: 'Hello, can you help me?' });
+r = await cafe2('GET', '/api/staff/threads'); assert.equal(r.threads.length, 1); assert.equal(r.threads[0].unread, 1);
+r = await asst('GET', '/api/staff/threads'); assert.equal(r.threads.length, 1); assert.equal(r.threads[0].merchant_id, null);
+const custId = r.threads[0].customer_id;
+await asst('POST', `/api/staff/threads/${custId}/assistant`, { body: 'Sure! Forwarding to San Juan.' });
+assert.equal((await cafe2('GET', `/api/staff/threads/${custId}/assistant`)).status, 403);
+await cafe2('POST', `/api/staff/threads/${custId}/2`, { body: 'Yes it is!' });
+r = await cust('GET', '/api/my/messages/2'); assert.equal(r.messages.length, 2);
+r = await cust('GET', '/api/my/messages/assistant'); assert.equal(r.messages[1].sender, 'staff');
+
+// reservations
+const fmt = (d) => new Date(Date.now() + 8 * 3600e3 + d * 86400e3).toISOString().slice(0, 10);
+assert.equal((await cust('POST', '/api/reservations', { pax: 29, event_date: fmt(10), event_time: '18:00' })).status, 400);
+assert.equal((await cust('POST', '/api/reservations', { pax: 40, event_date: fmt(2), event_time: '18:00' })).status, 400);
+r = await cust('POST', '/api/reservations', { pax: 40, event_date: fmt(3), event_time: '18:00' });
+assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.total, 18000);
+r = await bistroStaff('GET', '/api/staff/reservations'); assert.equal(r.reservations.length, 1);
+assert.equal((await cafe2('GET', '/api/staff/reservations')).reservations.length, 0);
+assert.equal((await bistroStaff('POST', `/api/staff/reservations/${r.reservations[0].id}/status`, { status: 'downpayment_paid' })).ok, true);
+
+// products: merchant edits own, not others
+const prods = (await cafe2('GET', '/api/staff/products')).products;
+assert.ok(prods.some((p) => p.id === americano.id));
+assert.equal((await cafe2('PUT', `/api/staff/products/${americano.id}`, { price: 1 })).status, 403, 'shared item owned by branch 1');
+assert.equal((await cafe2('PUT', `/api/staff/products/${special.id}`, { price: 155, available: false })).ok, true);
+assert.equal((await cafe2('POST', '/api/staff/products', { name: 'Halo-halo', price: 120, merchant_id: 6 })).ok, true);
+assert.equal(DB.raw.prepare("SELECT merchant_id FROM products WHERE name='Halo-halo'").get().merchant_id, 2, 'forced to own branch');
+r = await cust('GET', '/api/catalog'); assert.ok(!r.products.some((p) => p.id === special.id), 'unavailable hidden');
+
+r = await admin('GET', '/api/staff/summary'); assert.ok(r.summary.sales_today > 0);
+assert.equal((await cust('GET', '/api/staff/orders')).status, 401);
+assert.equal((await cust('GET', '/api/nope')).status, 404);
+console.log('ALL TESTS PASSED');

@@ -1,0 +1,18 @@
+name = "jainins-store"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+# Static storefront + staff pages; /api/* always goes to the Worker
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# D1 database already created in your Cloudflare account (APAC)
+[[d1_databases]]
+binding = "DB"
+database_name = "jainins-store"
+database_id = "f1111b18-0fd7-4280-ad1f-e9eec4817cfa"
+
+[observability]
+enabled = true

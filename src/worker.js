@@ -1,0 +1,702 @@
+// Jainin's Online Store — Cloudflare Worker API
+// Static files in /public are served by Workers Static Assets; everything under /api/* lands here.
+
+const SESSION_DAYS = 30;
+const BISTRO_PRICE_PER_PAX = 450;
+const BISTRO_MIN_PAX = 30;
+const BISTRO_MIN_DAYS_AHEAD = 3;
+
+const ORDER_STATUSES = ['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'];
+const PAYMENT_STATUSES = ['unpaid', 'pending_verification', 'verified', 'rejected'];
+const PAYMENT_METHODS = ['gcash', 'bank', 'cod', 'pay_at_branch'];
+const RESERVATION_STATUSES = ['pending', 'confirmed', 'downpayment_paid', 'completed', 'cancelled'];
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith('/api/')) {
+      return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
+    }
+    try {
+      return await route(request, env, url);
+    } catch (err) {
+      if (err instanceof HttpError) return json({ error: err.message }, err.status);
+      console.error(err);
+      return json({ error: 'Something went wrong. Please try again.' }, 500);
+    }
+  },
+};
+
+// ---------------------------------------------------------------- helpers
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const fail = (status, message) => { throw new HttpError(status, message); };
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers },
+  });
+}
+
+async function body(request) {
+  try { return await request.json(); } catch { fail(400, 'Invalid JSON body'); }
+}
+
+const str = (v, max = 500) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const int = (v) => { const n = Number.parseInt(v, 10); return Number.isFinite(n) ? n : null; };
+const money = (n) => Math.round(n * 100) / 100;
+
+function getCookie(request, name) {
+  const header = request.headers.get('cookie') || '';
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === name) return decodeURIComponent(rest.join('='));
+  }
+  return null;
+}
+
+function cookie(name, value, maxAgeSeconds) {
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+}
+
+function randomToken(bytes = 32) {
+  const arr = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...arr].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function randomCode(prefix) {
+  const d = new Date(Date.now() + 8 * 3600e3); // Asia/Manila date in the code
+  const ymd = d.toISOString().slice(2, 10).replace(/-/g, '');
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const rnd = crypto.getRandomValues(new Uint8Array(5));
+  return `${prefix}-${ymd}-${[...rnd].map((b) => alphabet[b % alphabet.length]).join('')}`;
+}
+
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+async function hashPassword(password, saltB64) {
+  const salt = saltB64 ? unb64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const iterations = 100000;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return `pbkdf2$${iterations}$${b64(salt)}$${b64(bits)}`;
+}
+
+async function verifyPassword(password, stored) {
+  if (!stored) return false;
+  const [, , salt, expected] = stored.split('$');
+  const actual = (await hashPassword(password, salt)).split('$')[3];
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+function checkPassword(pw) {
+  if (typeof pw !== 'string' || pw.length < 8) fail(400, 'Password must be at least 8 characters');
+}
+
+function normalizeMobile(m) {
+  const digits = str(m, 30).replace(/[^\d+]/g, '');
+  if (!digits) return '';
+  if (/^09\d{9}$/.test(digits)) return '+63' + digits.slice(1);
+  if (/^639\d{9}$/.test(digits)) return '+' + digits;
+  return digits;
+}
+
+async function createSession(env, kind, userId) {
+  const token = randomToken();
+  const expires = new Date(Date.now() + SESSION_DAYS * 86400e3).toISOString();
+  await env.DB.prepare('INSERT INTO sessions (token, kind, user_id, expires_at) VALUES (?, ?, ?, ?)')
+    .bind(token, kind, userId, expires).run();
+  return token;
+}
+
+async function sessionUser(request, env, kind) {
+  const token = getCookie(request, kind === 'staff' ? 'ssid' : 'sid');
+  if (!token) return null;
+  const s = await env.DB.prepare('SELECT * FROM sessions WHERE token = ? AND kind = ?').bind(token, kind).first();
+  if (!s || s.expires_at < new Date().toISOString()) return null;
+  const table = kind === 'staff' ? 'staff' : 'customers';
+  const user = await env.DB.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(s.user_id).first();
+  if (user) delete user.password_hash;
+  return user;
+}
+
+async function requireCustomer(request, env) {
+  const u = await sessionUser(request, env, 'customer');
+  if (!u) fail(401, 'Please log in first');
+  return u;
+}
+
+async function requireStaff(request, env, roles) {
+  const u = await sessionUser(request, env, 'staff');
+  if (!u) fail(401, 'Staff login required');
+  if (roles && !roles.includes(u.role)) fail(403, 'Not allowed for your account');
+  return u;
+}
+
+// Which merchant(s) a staff member may act on
+function canActOnMerchant(staff, merchantId) {
+  return staff.role === 'admin' || (staff.role === 'merchant' && staff.merchant_id === merchantId);
+}
+
+// ---------------------------------------------------------------- catalog
+
+async function loadCatalog(env, includeUnavailable = false) {
+  const merchants = (await env.DB.prepare('SELECT * FROM merchants ORDER BY id').all()).results;
+  const products = (await env.DB.prepare(
+    `SELECT * FROM products ${includeUnavailable ? '' : 'WHERE available = 1'} ORDER BY category, name`
+  ).all()).results;
+  const byId = new Map(merchants.map((m) => [m.id, m]));
+  for (const p of products) {
+    const owner = byId.get(p.merchant_id);
+    p.merchant_ids = p.brand_shared && owner
+      ? merchants.filter((m) => m.brand === owner.brand).map((m) => m.id)
+      : [p.merchant_id];
+  }
+  return { merchants, products };
+}
+
+// Validates items and groups them per merchant with server-side prices
+async function priceItems(env, items) {
+  if (!Array.isArray(items) || items.length === 0) fail(400, 'Your cart is empty');
+  if (items.length > 100) fail(400, 'Too many items');
+  const { merchants, products } = await loadCatalog(env);
+  const mById = new Map(merchants.map((m) => [m.id, m]));
+  const pById = new Map(products.map((p) => [p.id, p]));
+  const groups = new Map();
+  for (const it of items) {
+    const p = pById.get(int(it.product_id));
+    const mid = int(it.merchant_id);
+    const qty = int(it.qty);
+    if (!p) fail(400, 'An item in your cart is no longer available');
+    if (!p.merchant_ids.includes(mid)) fail(400, `${p.name} is not sold at that branch`);
+    if (!qty || qty < 1 || qty > 999) fail(400, `Invalid quantity for ${p.name}`);
+    const m = mById.get(mid);
+    if (!m.is_open) fail(400, `${m.name} is not accepting orders right now`);
+    if (!groups.has(mid)) groups.set(mid, { merchant: m, lines: [], subtotal: 0 });
+    const g = groups.get(mid);
+    g.lines.push({ product_id: p.id, name: p.name, price: p.price, qty });
+    g.subtotal = money(g.subtotal + p.price * qty);
+  }
+  return [...groups.values()];
+}
+
+async function insertOrder(env, g, o) {
+  const fee = o.fulfillment === 'delivery' ? g.merchant.delivery_fee : 0;
+  const code = randomCode('JN');
+  const paymentStatus = (o.payment_method === 'gcash' || o.payment_method === 'bank') && o.payment_ref
+    ? 'pending_verification' : 'unpaid';
+  const res = await env.DB.prepare(
+    `INSERT INTO orders (code, checkout_id, customer_id, merchant_id, placed_by_staff, customer_name, customer_contact,
+       fulfillment, address, schedule_at, notes, payment_method, payment_ref, payment_status, subtotal, delivery_fee, total)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`
+  ).bind(code, o.checkout_id ?? null, o.customer_id ?? null, g.merchant.id, o.staff_id ?? null,
+    o.customer_name, o.customer_contact, o.fulfillment, o.address || null, o.schedule_at || null, o.notes || null,
+    o.payment_method, o.payment_ref || null, paymentStatus, g.subtotal, fee, money(g.subtotal + fee)).first();
+  await env.DB.batch(g.lines.map((l) =>
+    env.DB.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?,?,?,?,?)')
+      .bind(res.id, l.product_id, l.name, l.price, l.qty)));
+  return { id: res.id, code, merchant: g.merchant.name, total: money(g.subtotal + fee), payment_info: g.merchant.payment_info };
+}
+
+function readOrderOptions(b) {
+  const fulfillment = b.fulfillment === 'pickup' ? 'pickup' : 'delivery';
+  const payment_method = PAYMENT_METHODS.includes(b.payment_method) ? b.payment_method : null;
+  if (!payment_method) fail(400, 'Choose a payment method');
+  if (fulfillment === 'pickup' && payment_method === 'cod') fail(400, 'Cash on delivery is only for delivery orders');
+  const address = str(b.address, 300);
+  if (fulfillment === 'delivery' && !address) fail(400, 'Delivery address is required');
+  return {
+    fulfillment, payment_method, address,
+    schedule_at: str(b.schedule_at, 40),
+    notes: str(b.notes, 500),
+    payment_ref: str(b.payment_ref, 80),
+  };
+}
+
+async function orderWithItems(env, id) {
+  const order = await env.DB.prepare(
+    `SELECT o.*, m.name AS merchant_name, m.location AS merchant_location, m.phone AS merchant_phone
+       FROM orders o JOIN merchants m ON m.id = o.merchant_id WHERE o.id = ?`).bind(id).first();
+  if (!order) return null;
+  order.items = (await env.DB.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY id').bind(id).all()).results;
+  return order;
+}
+
+// ---------------------------------------------------------------- router
+
+async function route(request, env, url) {
+  const p = url.pathname.replace(/\/+$/, '');
+  const m = request.method;
+  let match;
+
+  // ---------- public
+  if (p === '/api/catalog' && m === 'GET') {
+    return json(await loadCatalog(env));
+  }
+
+  // First-run: create the first admin. Needs SETUP_KEY secret and an empty staff table.
+  if (p === '/api/setup' && m === 'POST') {
+    const b = await body(request);
+    if (!env.SETUP_KEY || b.key !== env.SETUP_KEY) fail(403, 'Invalid setup key');
+    const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM staff').first();
+    if (count.n > 0) fail(409, 'Setup already done');
+    checkPassword(b.password);
+    const username = str(b.username, 40).toLowerCase();
+    if (!username) fail(400, 'Username required');
+    await env.DB.prepare('INSERT INTO staff (username, name, role, password_hash, must_change) VALUES (?,?,?,?,0)')
+      .bind(username, str(b.name, 80) || 'Administrator', 'admin', await hashPassword(b.password)).run();
+    return json({ ok: true });
+  }
+
+  // ---------- customer auth
+  if (p === '/api/auth/register' && m === 'POST') {
+    const b = await body(request);
+    const name = str(b.name, 80);
+    const email = str(b.email, 120).toLowerCase();
+    const mobile = normalizeMobile(b.mobile);
+    const location = str(b.location, 80);
+    if (!name) fail(400, 'Name is required');
+    if (!email && !mobile) fail(400, 'Enter an email or a mobile number');
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(400, 'Invalid email');
+    if (!location) fail(400, 'Location is required');
+    checkPassword(b.password);
+    const dupe = await env.DB.prepare('SELECT id FROM customers WHERE (email = ? AND ? <> \'\') OR (mobile = ? AND ? <> \'\')')
+      .bind(email, email, mobile, mobile).first();
+    if (dupe) fail(409, 'An account with that email or mobile already exists. Please log in.');
+    const row = await env.DB.prepare(
+      'INSERT INTO customers (name, email, mobile, location, address, password_hash) VALUES (?,?,?,?,?,?) RETURNING id'
+    ).bind(name, email || null, mobile || null, location, str(b.address, 300) || null, await hashPassword(b.password)).first();
+    const token = await createSession(env, 'customer', row.id);
+    return json({ ok: true }, 200, { 'set-cookie': cookie('sid', token, SESSION_DAYS * 86400) });
+  }
+
+  if (p === '/api/auth/login' && m === 'POST') {
+    const b = await body(request);
+    const login = str(b.login, 120).toLowerCase();
+    const user = await env.DB.prepare('SELECT * FROM customers WHERE email = ? OR mobile = ?')
+      .bind(login, normalizeMobile(login) || login).first();
+    if (!user || !(await verifyPassword(String(b.password || ''), user.password_hash))) fail(401, 'Wrong login or password');
+    const token = await createSession(env, 'customer', user.id);
+    return json({ ok: true }, 200, { 'set-cookie': cookie('sid', token, SESSION_DAYS * 86400) });
+  }
+
+  if (p === '/api/auth/logout' && m === 'POST') {
+    const token = getCookie(request, 'sid');
+    if (token) await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
+    return json({ ok: true }, 200, { 'set-cookie': cookie('sid', '', 0) });
+  }
+
+  if (p === '/api/me' && m === 'GET') {
+    return json({ user: await sessionUser(request, env, 'customer') });
+  }
+
+  if (p === '/api/me' && m === 'PUT') {
+    const u = await requireCustomer(request, env);
+    const b = await body(request);
+    await env.DB.prepare('UPDATE customers SET name = ?, location = ?, address = ? WHERE id = ?')
+      .bind(str(b.name, 80) || u.name, str(b.location, 80) || u.location, str(b.address, 300) || null, u.id).run();
+    return json({ ok: true });
+  }
+
+  // ---------- customer orders
+  if (p === '/api/checkout' && m === 'POST') {
+    const u = await requireCustomer(request, env);
+    const b = await body(request);
+    const opts = readOrderOptions(b);
+    const groups = await priceItems(env, b.items);
+    const checkout = await env.DB.prepare('INSERT INTO checkouts (customer_id) VALUES (?) RETURNING id').bind(u.id).first();
+    const orders = [];
+    for (const g of groups) {
+      orders.push(await insertOrder(env, g, {
+        ...opts, checkout_id: checkout.id, customer_id: u.id,
+        customer_name: u.name, customer_contact: u.mobile || u.email,
+      }));
+    }
+    return json({ ok: true, orders, grand_total: money(orders.reduce((s, o) => s + o.total, 0)) });
+  }
+
+  if (p === '/api/my/orders' && m === 'GET') {
+    const u = await requireCustomer(request, env);
+    const rows = (await env.DB.prepare(
+      `SELECT o.*, m.name AS merchant_name, m.payment_info FROM orders o JOIN merchants m ON m.id = o.merchant_id
+        WHERE o.customer_id = ? ORDER BY o.id DESC LIMIT 100`).bind(u.id).all()).results;
+    const items = rows.length ? (await env.DB.prepare(
+      `SELECT * FROM order_items WHERE order_id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map((r) => r.id)).all()).results : [];
+    for (const r of rows) r.items = items.filter((i) => i.order_id === r.id);
+    return json({ orders: rows });
+  }
+
+  if ((match = p.match(/^\/api\/my\/orders\/([\w-]+)\/payment$/)) && m === 'POST') {
+    const u = await requireCustomer(request, env);
+    const b = await body(request);
+    const ref = str(b.payment_ref, 80);
+    if (!ref) fail(400, 'Enter the payment reference number');
+    const method = b.payment_method === 'bank' ? 'bank' : 'gcash';
+    const o = await env.DB.prepare('SELECT * FROM orders WHERE code = ? AND customer_id = ?').bind(match[1], u.id).first();
+    if (!o) fail(404, 'Order not found');
+    if (o.payment_status === 'verified') fail(400, 'Payment already verified');
+    await env.DB.prepare(`UPDATE orders SET payment_method = ?, payment_ref = ?, payment_status = 'pending_verification',
+      updated_at = datetime('now') WHERE id = ?`).bind(method, ref, o.id).run();
+    return json({ ok: true });
+  }
+
+  if ((match = p.match(/^\/api\/my\/orders\/([\w-]+)\/cancel$/)) && m === 'POST') {
+    const u = await requireCustomer(request, env);
+    const o = await env.DB.prepare('SELECT * FROM orders WHERE code = ? AND customer_id = ?').bind(match[1], u.id).first();
+    if (!o) fail(404, 'Order not found');
+    if (o.status !== 'pending') fail(400, 'This order is already being processed. Please message the store.');
+    await env.DB.prepare(`UPDATE orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?`).bind(o.id).run();
+    return json({ ok: true });
+  }
+
+  // ---------- customer messages (merchant id or "assistant")
+  if (p === '/api/my/threads' && m === 'GET') {
+    const u = await requireCustomer(request, env);
+    const rows = (await env.DB.prepare(
+      `SELECT merchant_id, MAX(id) AS last_id, COUNT(*) AS n FROM messages WHERE customer_id = ? GROUP BY merchant_id`
+    ).bind(u.id).all()).results;
+    return json({ threads: rows });
+  }
+
+  if ((match = p.match(/^\/api\/my\/messages\/(assistant|\d+)$/))) {
+    const u = await requireCustomer(request, env);
+    const merchantId = match[1] === 'assistant' ? null : int(match[1]);
+    if (merchantId && !(await env.DB.prepare('SELECT id FROM merchants WHERE id = ?').bind(merchantId).first())) fail(404, 'Store not found');
+    if (m === 'POST') {
+      const text = str((await body(request)).body, 2000);
+      if (!text) fail(400, 'Message is empty');
+      await env.DB.prepare('INSERT INTO messages (customer_id, merchant_id, sender, body) VALUES (?,?,?,?)')
+        .bind(u.id, merchantId, 'customer', text).run();
+    }
+    const rows = (await env.DB.prepare(
+      `SELECT id, sender, body, created_at FROM messages WHERE customer_id = ? AND merchant_id IS ? ORDER BY id LIMIT 500`
+    ).bind(u.id, merchantId).all()).results;
+    return json({ messages: rows });
+  }
+
+  // ---------- Bistro reservations
+  if (p === '/api/reservations' && m === 'POST') {
+    const u = await requireCustomer(request, env);
+    const b = await body(request);
+    const bistro = await env.DB.prepare(`SELECT * FROM merchants WHERE kind = 'bistro' AND id = ?`).bind(int(b.merchant_id)).first()
+      || await env.DB.prepare(`SELECT * FROM merchants WHERE kind = 'bistro' ORDER BY id LIMIT 1`).first();
+    if (!bistro) fail(400, 'Reservations are not available');
+    const pax = int(b.pax);
+    if (!pax || pax < BISTRO_MIN_PAX) fail(400, `Minimum of ${BISTRO_MIN_PAX} guests`);
+    if (pax > 1000) fail(400, 'Please message the Bistro for very large events');
+    const date = str(b.event_date, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'Choose an event date');
+    const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10); // Manila
+    const minDate = new Date(Date.parse(today) + BISTRO_MIN_DAYS_AHEAD * 86400e3).toISOString().slice(0, 10);
+    if (date < minDate) fail(400, `Reservations must be made at least ${BISTRO_MIN_DAYS_AHEAD} days ahead (earliest: ${minDate})`);
+    const time = str(b.event_time, 10);
+    if (!/^\d{2}:\d{2}$/.test(time)) fail(400, 'Choose an event time');
+    const code = randomCode('RS');
+    await env.DB.prepare(
+      `INSERT INTO reservations (code, customer_id, merchant_id, event_date, event_time, pax, package, price_per_pax, total, notes)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`
+    ).bind(code, u.id, bistro.id, date, time, pax, 'buffet', BISTRO_PRICE_PER_PAX, pax * BISTRO_PRICE_PER_PAX, str(b.notes, 1000) || null).run();
+    return json({ ok: true, code, total: pax * BISTRO_PRICE_PER_PAX });
+  }
+
+  if (p === '/api/my/reservations' && m === 'GET') {
+    const u = await requireCustomer(request, env);
+    const rows = (await env.DB.prepare('SELECT * FROM reservations WHERE customer_id = ? ORDER BY id DESC').bind(u.id).all()).results;
+    return json({ reservations: rows });
+  }
+
+  // ================================================================ STAFF
+  if (p === '/api/staff/login' && m === 'POST') {
+    const b = await body(request);
+    const s = await env.DB.prepare('SELECT * FROM staff WHERE username = ?').bind(str(b.username, 40).toLowerCase()).first();
+    if (!s || !(await verifyPassword(String(b.password || ''), s.password_hash))) fail(401, 'Wrong username or password');
+    const token = await createSession(env, 'staff', s.id);
+    return json({ ok: true }, 200, { 'set-cookie': cookie('ssid', token, 7 * 86400) });
+  }
+
+  if (p === '/api/staff/logout' && m === 'POST') {
+    const token = getCookie(request, 'ssid');
+    if (token) await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
+    return json({ ok: true }, 200, { 'set-cookie': cookie('ssid', '', 0) });
+  }
+
+  if (p === '/api/staff/me' && m === 'GET') {
+    const s = await sessionUser(request, env, 'staff');
+    if (s && s.merchant_id) s.merchant = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(s.merchant_id).first();
+    return json({ staff: s });
+  }
+
+  if (p === '/api/staff/password' && m === 'POST') {
+    const s = await requireStaff(request, env);
+    const b = await body(request);
+    const full = await env.DB.prepare('SELECT password_hash FROM staff WHERE id = ?').bind(s.id).first();
+    if (!(await verifyPassword(String(b.current || ''), full.password_hash))) fail(400, 'Current password is wrong');
+    checkPassword(b.password);
+    await env.DB.prepare('UPDATE staff SET password_hash = ?, must_change = 0 WHERE id = ?').bind(await hashPassword(b.password), s.id).run();
+    return json({ ok: true });
+  }
+
+  // ---------- staff: orders
+  if (p === '/api/staff/orders' && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const where = [];
+    const args = [];
+    if (s.role === 'merchant') { where.push('o.merchant_id = ?'); args.push(s.merchant_id); }
+    else if (url.searchParams.get('merchant_id')) { where.push('o.merchant_id = ?'); args.push(int(url.searchParams.get('merchant_id'))); }
+    const status = url.searchParams.get('status');
+    if (status === 'open') where.push(`o.status NOT IN ('delivered','completed','cancelled')`);
+    else if (ORDER_STATUSES.includes(status)) { where.push('o.status = ?'); args.push(status); }
+    if (url.searchParams.get('payment') === 'pending_verification') where.push(`o.payment_status = 'pending_verification'`);
+    const q = str(url.searchParams.get('q'), 60);
+    if (q) { where.push('(o.code LIKE ? OR o.customer_name LIKE ?)'); args.push(`%${q}%`, `%${q}%`); }
+    const rows = (await env.DB.prepare(
+      `SELECT o.*, m.name AS merchant_name FROM orders o JOIN merchants m ON m.id = o.merchant_id
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY o.id DESC LIMIT 200`
+    ).bind(...args).all()).results;
+    return json({ orders: rows });
+  }
+
+  // Admin places an order and sends it to a branch (phone / walk-in / FB orders)
+  if (p === '/api/staff/orders' && m === 'POST') {
+    const s = await requireStaff(request, env, ['admin']);
+    const b = await body(request);
+    const opts = readOrderOptions(b);
+    const customer_name = str(b.customer_name, 80);
+    const customer_contact = str(b.customer_contact, 80);
+    if (!customer_name || !customer_contact) fail(400, 'Customer name and contact are required');
+    const targetMerchant = int(b.merchant_id);
+    const items = (b.items || []).map((i) => ({ ...i, merchant_id: targetMerchant }));
+    const groups = await priceItems(env, items);
+    const created = await insertOrder(env, groups[0], { ...opts, staff_id: s.id, customer_name, customer_contact });
+    if (opts.payment_ref) {
+      await env.DB.prepare(`UPDATE orders SET payment_status = 'verified' WHERE id = ?`).bind(created.id).run();
+    }
+    return json({ ok: true, order: created });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/orders\/(\d+)$/)) && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const o = await orderWithItems(env, int(match[1]));
+    if (!o || !canActOnMerchant(s, o.merchant_id)) fail(404, 'Order not found');
+    return json({ order: o });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/orders\/(\d+)\/(status|payment|reassign)$/)) && m === 'POST') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const o = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(int(match[1])).first();
+    if (!o || !canActOnMerchant(s, o.merchant_id)) fail(404, 'Order not found');
+    const b = await body(request);
+    if (match[2] === 'status') {
+      if (!ORDER_STATUSES.includes(b.status)) fail(400, 'Invalid status');
+      await env.DB.prepare(`UPDATE orders SET status = ?, updated_at = datetime('now'),
+        dispatched_at = CASE WHEN ? = 'dispatched' THEN datetime('now') ELSE dispatched_at END WHERE id = ?`)
+        .bind(b.status, b.status, o.id).run();
+    } else if (match[2] === 'payment') {
+      if (!PAYMENT_STATUSES.includes(b.payment_status)) fail(400, 'Invalid payment status');
+      await env.DB.prepare(`UPDATE orders SET payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
+        .bind(b.payment_status, o.id).run();
+    } else {
+      if (s.role !== 'admin') fail(403, 'Only admin can move orders between branches');
+      const target = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(int(b.merchant_id)).first();
+      if (!target) fail(400, 'Branch not found');
+      // every item must also be sold at the target branch
+      const { products } = await loadCatalog(env, true);
+      const items = (await env.DB.prepare('SELECT product_id, name FROM order_items WHERE order_id = ?').bind(o.id).all()).results;
+      for (const it of items) {
+        const pr = products.find((x) => x.id === it.product_id);
+        if (!pr || !pr.merchant_ids.includes(target.id)) fail(400, `${it.name} is not sold at ${target.name}`);
+      }
+      await env.DB.prepare(`UPDATE orders SET merchant_id = ?, updated_at = datetime('now') WHERE id = ?`).bind(target.id, o.id).run();
+    }
+    return json({ ok: true, order: await orderWithItems(env, o.id) });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/orders\/(\d+)\/items\/(\d+)\/check$/)) && m === 'POST') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const o = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(int(match[1])).first();
+    if (!o || !canActOnMerchant(s, o.merchant_id)) fail(404, 'Order not found');
+    const b = await body(request);
+    await env.DB.prepare('UPDATE order_items SET checked = ? WHERE id = ? AND order_id = ?')
+      .bind(b.checked ? 1 : 0, int(match[2]), o.id).run();
+    return json({ ok: true });
+  }
+
+  // ---------- staff: products
+  if (p === '/api/staff/products' && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const { merchants, products } = await loadCatalog(env, true);
+    const visible = s.role === 'admin' ? products : products.filter((x) => x.merchant_ids.includes(s.merchant_id));
+    return json({ merchants, products: visible });
+  }
+
+  if (p === '/api/staff/products' && m === 'POST') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const b = await body(request);
+    const merchantId = s.role === 'admin' ? int(b.merchant_id) : s.merchant_id;
+    if (!merchantId) fail(400, 'Choose a store');
+    const name = str(b.name, 120);
+    const price = Number(b.price);
+    if (!name || !(price >= 0)) fail(400, 'Name and price are required');
+    const row = await env.DB.prepare(
+      `INSERT INTO products (merchant_id, brand_shared, name, description, category, price, image_url, available)
+       VALUES (?,?,?,?,?,?,?,?) RETURNING id`
+    ).bind(merchantId, b.brand_shared ? 1 : 0, name, str(b.description, 500) || null, str(b.category, 60) || null,
+      money(price), str(b.image_url, 500) || null, b.available === false ? 0 : 1).first();
+    return json({ ok: true, id: row.id });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/products\/(\d+)$/)) && m === 'PUT') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const pr = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(int(match[1])).first();
+    if (!pr || !canActOnMerchant(s, pr.merchant_id)) fail(403, 'You can only edit your own store’s items');
+    const b = await body(request);
+    const price = b.price === undefined ? pr.price : Number(b.price);
+    if (!(price >= 0)) fail(400, 'Invalid price');
+    await env.DB.prepare(
+      `UPDATE products SET name = ?, description = ?, category = ?, price = ?, image_url = ?, available = ?, brand_shared = ? WHERE id = ?`
+    ).bind(str(b.name, 120) || pr.name, b.description !== undefined ? str(b.description, 500) : pr.description,
+      b.category !== undefined ? str(b.category, 60) : pr.category, money(price),
+      b.image_url !== undefined ? str(b.image_url, 500) : pr.image_url,
+      b.available === undefined ? pr.available : (b.available ? 1 : 0),
+      b.brand_shared === undefined ? pr.brand_shared : (b.brand_shared ? 1 : 0), pr.id).run();
+    return json({ ok: true });
+  }
+
+  // ---------- staff: store settings
+  if ((match = p.match(/^\/api\/staff\/merchants\/(\d+)$/)) && m === 'PUT') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const mid = int(match[1]);
+    if (!canActOnMerchant(s, mid)) fail(403, 'Not your store');
+    const cur = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(mid).first();
+    if (!cur) fail(404, 'Store not found');
+    const b = await body(request);
+    await env.DB.prepare('UPDATE merchants SET phone = ?, payment_info = ?, is_open = ?, delivery_fee = ? WHERE id = ?')
+      .bind(b.phone !== undefined ? str(b.phone, 40) : cur.phone,
+        b.payment_info !== undefined ? str(b.payment_info, 500) : cur.payment_info,
+        b.is_open === undefined ? cur.is_open : (b.is_open ? 1 : 0),
+        b.delivery_fee === undefined ? cur.delivery_fee : money(Math.max(0, Number(b.delivery_fee) || 0)), mid).run();
+    return json({ ok: true });
+  }
+
+  // ---------- staff: accounts (admin only)
+  if (p === '/api/staff/users' && m === 'GET') {
+    await requireStaff(request, env, ['admin']);
+    const rows = (await env.DB.prepare(
+      `SELECT s.id, s.username, s.name, s.role, s.merchant_id, m.name AS merchant_name FROM staff s
+       LEFT JOIN merchants m ON m.id = s.merchant_id ORDER BY s.role, s.username`).all()).results;
+    return json({ users: rows });
+  }
+
+  if (p === '/api/staff/users' && m === 'POST') {
+    await requireStaff(request, env, ['admin']);
+    const b = await body(request);
+    const role = ['admin', 'merchant', 'assistant'].includes(b.role) ? b.role : fail(400, 'Invalid role');
+    const username = str(b.username, 40).toLowerCase();
+    if (!/^[a-z0-9._-]{3,40}$/.test(username)) fail(400, 'Username: 3–40 letters, numbers, dot, dash');
+    const merchantId = role === 'merchant' ? int(b.merchant_id) : null;
+    if (role === 'merchant' && !merchantId) fail(400, 'Choose the branch for this account');
+    checkPassword(b.password);
+    if (await env.DB.prepare('SELECT id FROM staff WHERE username = ?').bind(username).first()) fail(409, 'Username taken');
+    await env.DB.prepare('INSERT INTO staff (username, name, role, merchant_id, password_hash) VALUES (?,?,?,?,?)')
+      .bind(username, str(b.name, 80) || username, role, merchantId, await hashPassword(b.password)).run();
+    return json({ ok: true });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/users\/(\d+)$/)) && m === 'DELETE') {
+    const s = await requireStaff(request, env, ['admin']);
+    if (int(match[1]) === s.id) fail(400, 'You cannot remove your own account');
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM sessions WHERE kind = 'staff' AND user_id = ?`).bind(int(match[1])),
+      env.DB.prepare('DELETE FROM staff WHERE id = ?').bind(int(match[1])),
+    ]);
+    return json({ ok: true });
+  }
+
+  // ---------- staff: messages
+  if (p === '/api/staff/threads' && m === 'GET') {
+    const s = await requireStaff(request, env);
+    let filter = '';
+    const args = [];
+    if (s.role === 'merchant') { filter = 'WHERE msg.merchant_id = ?'; args.push(s.merchant_id); }
+    else if (s.role === 'assistant') filter = 'WHERE msg.merchant_id IS NULL';
+    const rows = (await env.DB.prepare(
+      `SELECT msg.customer_id, msg.merchant_id, c.name AS customer_name, c.mobile, c.email, mer.name AS merchant_name,
+              MAX(msg.id) AS last_id, MAX(msg.created_at) AS last_at,
+              SUM(CASE WHEN msg.sender = 'customer' AND msg.read_by_staff = 0 THEN 1 ELSE 0 END) AS unread
+         FROM messages msg JOIN customers c ON c.id = msg.customer_id LEFT JOIN merchants mer ON mer.id = msg.merchant_id
+         ${filter} GROUP BY msg.customer_id, msg.merchant_id ORDER BY last_id DESC LIMIT 200`
+    ).bind(...args).all()).results;
+    return json({ threads: rows });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/threads\/(\d+)\/(assistant|\d+)$/))) {
+    const s = await requireStaff(request, env);
+    const customerId = int(match[1]);
+    const merchantId = match[2] === 'assistant' ? null : int(match[2]);
+    if (merchantId === null && s.role === 'merchant') fail(403, 'Shop assistant inbox only');
+    if (merchantId !== null && s.role === 'merchant' && s.merchant_id !== merchantId) fail(403, 'Not your store');
+    if (merchantId !== null && s.role === 'assistant') fail(403, 'Store inboxes are for store staff');
+    if (m === 'POST') {
+      const b = await body(request);
+      const text = str(b.body, 2000);
+      if (!text) fail(400, 'Message is empty');
+      // Shop assistant can relay a message into a store's thread with this customer
+      const target = b.relay_to_merchant_id && merchantId === null ? int(b.relay_to_merchant_id) : merchantId;
+      await env.DB.prepare('INSERT INTO messages (customer_id, merchant_id, sender, staff_id, body) VALUES (?,?,?,?,?)')
+        .bind(customerId, target, 'staff', s.id, text).run();
+    }
+    await env.DB.prepare(`UPDATE messages SET read_by_staff = 1 WHERE customer_id = ? AND merchant_id IS ? AND sender = 'customer'`)
+      .bind(customerId, merchantId).run();
+    const rows = (await env.DB.prepare(
+      `SELECT msg.id, msg.sender, msg.body, msg.created_at, st.name AS staff_name FROM messages msg
+       LEFT JOIN staff st ON st.id = msg.staff_id WHERE msg.customer_id = ? AND msg.merchant_id IS ? ORDER BY msg.id LIMIT 500`
+    ).bind(customerId, merchantId).all()).results;
+    return json({ messages: rows });
+  }
+
+  // ---------- staff: reservations
+  if (p === '/api/staff/reservations' && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const args = [];
+    let filter = '';
+    if (s.role === 'merchant') { filter = 'WHERE r.merchant_id = ?'; args.push(s.merchant_id); }
+    const rows = (await env.DB.prepare(
+      `SELECT r.*, c.name AS customer_name, c.mobile, c.email FROM reservations r JOIN customers c ON c.id = r.customer_id
+       ${filter} ORDER BY r.event_date, r.event_time LIMIT 300`).bind(...args).all()).results;
+    return json({ reservations: rows });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/reservations\/(\d+)\/status$/)) && m === 'POST') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const r = await env.DB.prepare('SELECT * FROM reservations WHERE id = ?').bind(int(match[1])).first();
+    if (!r || !canActOnMerchant(s, r.merchant_id)) fail(404, 'Reservation not found');
+    const b = await body(request);
+    if (!RESERVATION_STATUSES.includes(b.status)) fail(400, 'Invalid status');
+    await env.DB.prepare('UPDATE reservations SET status = ? WHERE id = ?').bind(b.status, r.id).run();
+    return json({ ok: true });
+  }
+
+  // ---------- staff: dashboard counts
+  if (p === '/api/staff/summary' && m === 'GET') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const scope = s.role === 'merchant' ? 'WHERE merchant_id = ?' : '';
+    const args = s.role === 'merchant' ? [s.merchant_id] : [];
+    const row = await env.DB.prepare(
+      `SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+              SUM(CASE WHEN status IN ('confirmed','preparing') THEN 1 ELSE 0 END) AS in_progress,
+              SUM(CASE WHEN status = 'dispatched' THEN 1 ELSE 0 END) AS dispatched,
+              SUM(CASE WHEN payment_status = 'pending_verification' THEN 1 ELSE 0 END) AS to_verify,
+              SUM(CASE WHEN date(created_at, '+8 hours') = date('now', '+8 hours') AND status <> 'cancelled' THEN total ELSE 0 END) AS sales_today
+         FROM orders ${scope}`).bind(...args).first();
+    return json({ summary: row });
+  }
+
+  fail(404, 'Not found');
+}
