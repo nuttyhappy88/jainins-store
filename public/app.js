@@ -13,7 +13,7 @@ function loadCart() {
   try { return JSON.parse(localStorage.getItem('jn_cart') || '[]'); } catch { return []; }
 }
 const cartCount = () => state.cart.reduce((s, l) => s + l.qty, 0);
-const cartTotal = () => state.cart.reduce((s, l) => s + (product(l.product_id)?.price || 0) * l.qty, 0);
+const cartTotal = () => state.cart.reduce((s, l) => { const p = product(l.product_id); return s + (p ? priced(p, l.opts).price : 0) * l.qty; }, 0);
 function saveCart() {
   try { localStorage.setItem('jn_cart', JSON.stringify(state.cart)); } catch { /* storage unavailable */ }
   const n = cartCount();
@@ -21,6 +21,27 @@ function saveCart() {
   updateCartBar();
 }
 const merchant = (id) => state.catalog.merchants.find((m) => m.id === id);
+// item options: price and label for a set of picks {groupIndex: choiceIndex | [choiceIndexes]}
+function priced(p, opts = {}) {
+  let price = p.price;
+  const parts = [];
+  (p.options || []).forEach((g, gi) => {
+    if (g.type === 'one') { const c = g.choices[opts?.[gi] ?? 0] || g.choices[0]; price += c.add; parts.push(c.label); }
+    else for (const i of opts?.[gi] || []) { const c = g.choices[i]; if (c) { price += c.add; parts.push(`+ ${c.label}`); } }
+  });
+  return { price, label: parts.join(', ') };
+}
+// lowest price across required choices, and whether it varies
+function fromPrice(p) {
+  let min = p.price; let varies = false;
+  for (const g of p.options || []) if (g.type === 'one' && g.choices.length) {
+    const adds = g.choices.map((c) => c.add);
+    min += Math.min(...adds); if (new Set(adds).size > 1) varies = true;
+  }
+  return { min, varies };
+}
+const needsChoice = (p) => (p.options || []).some((g) => g.type === 'one' && g.choices.length > 1);
+const sameOpts = (a, b) => JSON.stringify(a || {}) === JSON.stringify(b || {});
 const product = (id) => state.catalog.products.find((p) => p.id === id);
 const firstName = () => (state.user?.name || '').split(' ')[0];
 
@@ -118,12 +139,14 @@ function productCard(p, storeId) {
   const from = storeId ? '' : fixed ? seller.name
     : manyBrands ? `At ${sellers.length} Jainin's shops` : `${seller.brand} · ${sellers.map((s) => s.location).join(', ')}`;
   const canAdd = !fixed || seller.is_open;
-  return `<article class="product" data-theme="${themeOf(seller)}" data-view="${p.id}" data-merchant="${fixed || ''}" tabindex="0" aria-label="${esc(p.name)}, ${peso(p.price)}">
-    ${onlyHere ? `<span class="pill dark">Only at ${esc(seller.location)}</span>` : ''}
+  const fp = fromPrice(p);
+  const tag = p.badge ? `<span class="pill badge-tag">${esc(p.badge)}</span>` : onlyHere ? `<span class="pill dark">Only at ${esc(seller.location)}</span>` : '';
+  return `<article class="product" data-theme="${themeOf(seller)}" data-view="${p.id}" data-merchant="${fixed || ''}" tabindex="0" aria-label="${esc(p.name)}, ${fp.varies ? 'from ' : ''}${peso(fp.min)}">
+    ${tag}
     <div class="well">${p.image_url ? `<img src="${esc(p.image_url)}" alt="" loading="lazy">` : brandIcon(seller, 44)}</div>
     <p class="name">${esc(p.name)}</p>
     ${from ? `<p class="from">${esc(from)}</p>` : p.description ? `<p class="desc">${esc(p.description)}</p>` : ''}
-    <div class="buy"><span class="price">${peso(p.price)}</span>
+    <div class="buy"><span class="price">${fp.varies ? '<small class="muted" style="font-weight:500;font-size:12px">from </small>' : ''}${peso(fp.min)}</span>
       ${canAdd ? `<button class="round-add" data-add="${p.id}" data-merchant="${fixed || ''}" aria-label="Add ${esc(p.name)}">${icon('plus', 20)}</button>`
         : '<span class="na">Closed now</span>'}</div>
   </article>`;
@@ -134,7 +157,7 @@ function bindProducts(root) {
     e.stopPropagation();
     const pid = Number(btn.dataset.add);
     const mid = Number(btn.dataset.merchant);
-    if (!mid) return openProduct(pid, null); // shared item, several branches: choose one first
+    if (!mid || needsChoice(product(pid))) return openProduct(pid, mid || null); // choose branch or option first
     const mm = merchant(mid);
     if (!mm.is_open) return toast(`${mm.name} is not taking orders right now`, true);
     addToCart(pid, mid);
@@ -149,7 +172,7 @@ function bindProducts(root) {
 // ---------------------------------------------------------------- home
 function renderHome(view) {
   const { merchants, products } = state.catalog;
-  const cats = [...new Set(products.map((p) => p.category).filter(Boolean))].sort();
+  const cats = [...new Set(products.map((p) => p.category).filter(Boolean))];
   const bistro = merchants.find((m) => m.kind === 'bistro');
   view.innerHTML = `
     <section class="greet">
@@ -265,9 +288,12 @@ function renderStore(view, id) {
     const html = cats.map((c, i) => {
       const list = items.filter((p) => (p.category || 'Other') === c && matches(p, lq));
       if (!list.length) return '';
+      const subs = [...new Set(list.map((p) => p.subcategory || ''))];
       return `<section class="menu-section" id="cat-${i}" data-sec="${i}">
         <h2>${esc(c)} <span class="muted small">${list.length}</span></h2>
-        <div class="grid">${list.map((p) => productCard(p, m.id)).join('')}</div></section>`;
+        ${subs.map((sub) => `${sub ? `<h3 class="sub-head">${esc(sub)}</h3>` : ''}
+          <div class="grid">${list.filter((p) => (p.subcategory || '') === sub).map((p) => productCard(p, m.id)).join('')}</div>`).join('')}
+        </section>`;
     }).join('');
     $('#menu').innerHTML = html || `<div class="empty">${icon('search', 32)}<p>${items.length ? 'No items match your search.' : 'This shop has no items online yet.'}</p></div>`;
     bindProducts($('#menu'));
@@ -332,7 +358,11 @@ function openProduct(pid, mid) {
     <div class="sheet-body stack" style="padding-top:var(--space-5)">
       ${p.category ? `<span class="caption muted">${esc(p.category)}</span>` : ''}
       <h2 style="font-size:22px;line-height:28px">${esc(p.name)}</h2>
+      ${p.badge ? `<span class="pill badge-tag" style="align-self:flex-start">${esc(p.badge)}</span>` : ''}
       ${p.description ? `<p class="muted">${esc(p.description)}</p>` : ''}
+      ${(p.options || []).map((g, gi) => `<div class="opt-group"><label>${esc(g.name)}${g.type === 'many' ? ' <span class="muted small">(optional)</span>' : ''}</label>
+        <div class="opts">${g.choices.map((c, ci) => `<label class="opt"><input type="${g.type === 'one' ? 'radio' : 'checkbox'}" name="pv-o${gi}" value="${ci}" ${g.type === 'one' && ci === 0 ? 'checked' : ''}>
+          <span>${esc(c.label)}${c.add ? ` <small>${c.add > 0 ? '+' : '−'}${peso(Math.abs(c.add))}</small>` : ''}</span></label>`).join('')}</div></div>`).join('')}
       <div><label>Order from</label>
         <div class="opts">${sellers.map((s) => `<label class="opt"><input type="radio" name="pv-branch" value="${s.id}" ${s.id === chosen ? 'checked' : ''} ${s.is_open ? '' : 'disabled'}>
           <span>${esc(sellers.length > 1 && new Set(sellers.map((x) => x.brand)).size === 1 ? s.location : s.name)}${s.is_open ? '' : ' <small>closed</small>'}</span></label>`).join('')}</div></div>
@@ -344,7 +374,17 @@ function openProduct(pid, mid) {
       <div class="total"><small>Total</small><b id="pv-total">${peso(p.price)}</b></div>
       <button class="btn lg" id="pv-add">Add to cart</button>
     </div>`, { theme: themeOf(seller) });
-  const upd = () => { $('#pv-q', el).textContent = qty; $('#pv-total', el).textContent = peso(p.price * qty); };
+  const picks = () => {
+    const o = {};
+    (p.options || []).forEach((g, gi) => {
+      const sel = $$(`input[name=pv-o${gi}]:checked`, el).map((x) => Number(x.value));
+      o[gi] = g.type === 'one' ? (sel[0] ?? 0) : sel;
+    });
+    return o;
+  };
+  const upd = () => { $('#pv-q', el).textContent = qty; $('#pv-total', el).textContent = peso(priced(p, picks()).price * qty); };
+  $$('input[name^=pv-o]', el).forEach((x) => x.addEventListener('change', upd));
+  upd();
   $('#pv-dec', el).onclick = () => { qty = Math.max(1, qty - 1); upd(); };
   $('#pv-inc', el).onclick = () => { qty += 1; upd(); };
   $$('input[name=pv-branch]', el).forEach((r) => r.addEventListener('change', () => {
@@ -357,15 +397,15 @@ function openProduct(pid, mid) {
   $('#pv-add', el).onclick = () => {
     const mm = merchant(chosen);
     if (!mm.is_open) return toast(`${mm.name} is not taking orders right now`, true);
-    addToCart(p.id, chosen, qty);
+    addToCart(p.id, chosen, qty, picks());
     close();
   };
 }
 
 // ---------------------------------------------------------------- cart
-function addToCart(pid, mid, qty = 1) {
-  const line = state.cart.find((l) => l.product_id === pid && l.merchant_id === mid);
-  if (line) line.qty += qty; else state.cart.push({ product_id: pid, merchant_id: mid, qty });
+function addToCart(pid, mid, qty = 1, opts = {}) {
+  const line = state.cart.find((l) => l.product_id === pid && l.merchant_id === mid && sameOpts(l.opts, opts));
+  if (line) line.qty += qty; else state.cart.push({ product_id: pid, merchant_id: mid, qty, opts });
   saveCart();
   toast(`Added ${product(pid).name} from ${merchant(mid).location}`);
 }
@@ -377,8 +417,9 @@ function cartGroups() {
     if (!p) continue;
     if (!groups.has(l.merchant_id)) groups.set(l.merchant_id, { m: merchant(l.merchant_id), lines: [], subtotal: 0 });
     const g = groups.get(l.merchant_id);
-    g.lines.push({ ...l, p });
-    g.subtotal += p.price * l.qty;
+    const pr = priced(p, l.opts);
+    g.lines.push({ ...l, p, unit: pr.price, label: pr.label, idx: state.cart.indexOf(l) });
+    g.subtotal += pr.price * l.qty;
   }
   return [...groups.values()];
 }
@@ -395,9 +436,9 @@ function openCart() {
           <div class="card cart-group" data-theme="${themeOf(g.m)}">
             <h3>${mark(g.m)}${esc(g.m.name)}</h3>
             ${g.lines.map((l) => `<div class="line">
-              <div><div class="name">${esc(l.p.name)}</div><div class="muted small">${peso(l.p.price)}</div></div>
-              <div class="stepper"><button data-dec="${l.product_id}:${l.merchant_id}" aria-label="One less">${icon('minus', 16)}</button><span>${l.qty}</span><button class="plus" data-inc="${l.product_id}:${l.merchant_id}" aria-label="One more">${icon('plus', 16)}</button></div>
-              <div class="price right">${peso(l.p.price * l.qty)}</div></div>`).join('')}
+              <div><div class="name">${esc(l.p.name)}</div>${l.label ? `<div class="muted small">${esc(l.label)}</div>` : ''}<div class="muted small">${peso(l.unit)}</div></div>
+              <div class="stepper"><button data-dec="${l.idx}" aria-label="One less">${icon('minus', 16)}</button><span>${l.qty}</span><button class="plus" data-inc="${l.idx}" aria-label="One more">${icon('plus', 16)}</button></div>
+              <div class="price right">${peso(l.unit * l.qty)}</div></div>`).join('')}
           </div>`).join('') + `<p class="muted small">Items from different shops become separate orders, each prepared and delivered by that shop.</p>`
         : `<div class="empty">${icon('bag', 40)}<p>Your cart is empty.</p></div>`}
       </div>
@@ -407,8 +448,7 @@ function openCart() {
     $('[data-x]', el).onclick = close;
     const go = $('#go-checkout', el); if (go) go.onclick = close;
     $$('[data-inc],[data-dec]', el).forEach((b) => b.addEventListener('click', () => {
-      const [pid, mid] = (b.dataset.inc || b.dataset.dec).split(':').map(Number);
-      const line = state.cart.find((l) => l.product_id === pid && l.merchant_id === mid);
+      const line = state.cart[Number(b.dataset.inc || b.dataset.dec)];
       line.qty += b.dataset.inc ? 1 : -1;
       if (line.qty <= 0) state.cart = state.cart.filter((l) => l !== line);
       saveCart(); draw();
@@ -450,7 +490,7 @@ function renderCheckout(view) {
       <div class="stack">
         ${groups.map((g) => `<div class="card stack" data-theme="${themeOf(g.m)}">
           <h3 class="row" style="gap:var(--space-2)">${mark(g.m)}${esc(g.m.name)}</h3>
-          <div>${g.lines.map((l) => `<div class="row between small"><span>${l.qty} × ${esc(l.p.name)}</span><span>${peso(l.p.price * l.qty)}</span></div>`).join('')}</div>
+          <div>${g.lines.map((l) => `<div class="row between small"><span>${l.qty} × ${esc(l.p.name)}${l.label ? ` <span class="muted">(${esc(l.label)})</span>` : ''}</span><span>${peso(l.unit * l.qty)}</span></div>`).join('')}</div>
           <div class="row between small muted fee"><span>Delivery fee</span><span>${peso(g.m.delivery_fee)}</span></div>
           ${g.m.payment_info ? `<div class="panel small pay-to">${icon('wallet', 16)} Pay to: ${esc(g.m.payment_info)}</div>` : ''}
         </div>`).join('')}

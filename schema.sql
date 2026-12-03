@@ -9,6 +9,7 @@ DROP TABLE IF EXISTS checkouts;
 DROP TABLE IF EXISTS sessions;
 DROP TABLE IF EXISTS staff;
 DROP TABLE IF EXISTS customers;
+DROP TABLE IF EXISTS product_hidden;
 DROP TABLE IF EXISTS product_outlets;
 DROP TABLE IF EXISTS products;
 DROP TABLE IF EXISTS merchants;
@@ -43,12 +44,23 @@ CREATE TABLE products (
   price         REAL NOT NULL,
   image_url     TEXT,
   available     INTEGER NOT NULL DEFAULT 1,
-  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  subcategory   TEXT,                      -- e.g. "Rice Bowls" under "Going Solo"
+  options       TEXT,                      -- JSON [{name, type: one|many, choices: [{label, add}]}]
+  badge         TEXT,                      -- e.g. "Best seller"
+  sort_order    INTEGER NOT NULL DEFAULT 0 -- menu order (categories appear in this order)
 );
 CREATE INDEX idx_products_merchant ON products(merchant_id);
 
 -- Extra shops (any brand) that also sell a product, e.g. specialty cakes at every shop but the flower shop
 CREATE TABLE product_outlets (
+  product_id  INTEGER NOT NULL REFERENCES products(id),
+  merchant_id INTEGER NOT NULL REFERENCES merchants(id),
+  PRIMARY KEY (product_id, merchant_id)
+);
+
+-- A shop that normally sells an item but has switched it off (sold out, not offered there)
+CREATE TABLE product_hidden (
   product_id  INTEGER NOT NULL REFERENCES products(id),
   merchant_id INTEGER NOT NULL REFERENCES merchants(id),
   PRIMARY KEY (product_id, merchant_id)

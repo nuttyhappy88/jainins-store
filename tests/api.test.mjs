@@ -156,4 +156,52 @@ assert.ok((await cafe2('GET', '/api/staff/products')).products.some((p) => p.id 
 assert.equal((await admin('PUT', `/api/staff/products/${ube.id}`, { outlet_ids: [1] })).ok, true);
 r = await cust('GET', '/api/catalog');
 assert.deepEqual(r.products.find((p) => p.id === ube.id).merchant_ids, [1, 3, 4]);
+
+// bistro menu: options priced on the server, categories in menu order, best sellers
+r = await cust('GET', '/api/catalog');
+const bistroItems = r.products.filter((p) => p.merchant_id === 5 && p.sort_order >= 100 && p.sort_order < 500);
+assert.equal(bistroItems.length, 130);
+assert.equal(bistroItems[0].category, 'Set Meal');
+const pansit = r.products.find((p) => p.name === 'Pansit Guisado');
+assert.deepEqual(pansit.options[0].choices.map((c) => c.label), ['Plain', 'Pork', 'Chicken']);
+const pizza = r.products.find((p) => p.name === 'Hawaiian');
+assert.equal(pizza.badge, 'Best seller');
+const latte = r.products.find((p) => p.name === 'Caramel Latte');
+r = await cust('POST', '/api/checkout', { items: [
+  { product_id: pansit.id, merchant_id: 5, qty: 2, opts: { 0: 1 } },                 // pork 320
+  { product_id: pizza.id, merchant_id: 5, qty: 1, opts: { 0: [2, 6] } },              // 365 + bacon 80 + mushroom 50
+  { product_id: latte.id, merchant_id: 5, qty: 1, opts: { 0: 1, 1: [0] } },           // iced 170 + shot 50
+], fulfillment: 'pickup', payment_method: 'pay_at_branch' });
+assert.equal(r.ok, true, JSON.stringify(r));
+assert.equal(r.orders[0].total, 640 + 495 + 220);
+const bo = (await admin('GET', `/api/staff/orders/${r.orders[0].id}`)).order;
+assert.ok(bo.items.some((i) => i.name === 'Pansit Guisado (Pork)' && i.price === 320));
+assert.ok(bo.items.some((i) => i.name === 'Hawaiian (+ Bacon, + Mushroom)' && i.price === 495));
+assert.ok(bo.items.some((i) => i.name === 'Caramel Latte (Iced, + Extra shot of espresso)'));
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: pansit.id, merchant_id: 5, qty: 1, opts: { 0: 9 } }], fulfillment: 'pickup', payment_method: 'pay_at_branch' })).status, 400);
+assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: pansit.id, merchant_id: 2, qty: 1 }], fulfillment: 'pickup', payment_method: 'pay_at_branch' })).status, 400, 'bistro only by default');
+
+// per-shop availability
+assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id], state: 'available' })).changed, 0, 'shop cannot add items it does not sell');
+assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id, latte.id], state: 'available' })).changed, 2);
+r = await cust('GET', '/api/catalog');
+assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [2, 5]);
+assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'paused' })).changed, 1);
+r = await cust('GET', '/api/catalog');
+assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [5], 'paused hidden from customers');
+assert.deepEqual((await cafe2('GET', '/api/staff/products')).products.find((p) => p.id === latte.id).paused_ids, [2]);
+assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 5, product_ids: [latte.id], state: 'paused' })).status, 403, 'not their shop');
+assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'not_sold' })).status, 403);
+await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'available' });
+assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id], state: 'not_sold' })).changed, 1);
+r = await cust('GET', '/api/catalog');
+assert.deepEqual(r.products.find((p) => p.id === pansit.id).merchant_ids, [5]);
+assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [2, 5]);
+// cakes: stop selling at Pangi (own brand) hides it there only
+const cake = r.products.find((p) => p.name === 'Carrot Cake');
+await admin('POST', '/api/staff/products/availability', { merchant_id: 4, product_ids: [cake.id], state: 'not_sold' });
+assert.deepEqual((await cust('GET', '/api/catalog')).products.find((p) => p.id === cake.id).merchant_ids, [1, 2, 3, 5]);
+// options editing validated
+assert.equal((await admin('PUT', `/api/staff/products/${pansit.id}`, { options: [{ name: '', choices: [] }] })).status, 400);
+assert.equal((await admin('PUT', `/api/staff/products/${pansit.id}`, { options: [{ name: 'Choice', type: 'one', choices: [{ label: 'Plain', add: 0 }, { label: 'Seafood', add: 120 }] }] })).ok, true);
 console.log('ALL TESTS PASSED');

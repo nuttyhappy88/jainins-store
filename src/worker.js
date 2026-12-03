@@ -150,8 +150,14 @@ function canActOnMerchant(staff, merchantId) {
 async function loadCatalog(env, includeUnavailable = false) {
   const merchants = (await env.DB.prepare('SELECT * FROM merchants ORDER BY id').all()).results;
   const products = (await env.DB.prepare(
-    `SELECT * FROM products ${includeUnavailable ? '' : 'WHERE available = 1'} ORDER BY category, name`
+    `SELECT * FROM products ${includeUnavailable ? '' : 'WHERE available = 1'} ORDER BY sort_order, category, name`
   ).all()).results;
+  // shops that paused an item they normally sell (sold out, not today)
+  const paused = new Map();
+  for (const h of (await env.DB.prepare('SELECT product_id, merchant_id FROM product_hidden').all()).results) {
+    if (!paused.has(h.product_id)) paused.set(h.product_id, new Set());
+    paused.get(h.product_id).add(h.merchant_id);
+  }
   const byId = new Map(merchants.map((m) => [m.id, m]));
   // extra shops an item is sold at, across brands (e.g. specialty cakes at every shop but the flower shop)
   const outlets = new Map();
@@ -165,10 +171,54 @@ async function loadCatalog(env, includeUnavailable = false) {
       ? merchants.filter((m) => m.brand === owner.brand).map((m) => m.id)
       : [p.merchant_id]);
     for (const mid of outlets.get(p.id) || []) if (byId.has(mid)) ids.add(mid);
-    p.merchant_ids = merchants.map((m) => m.id).filter((id) => ids.has(id));
+    const off = paused.get(p.id) || new Set();
+    p.merchant_ids = merchants.map((m) => m.id).filter((id) => ids.has(id) && (includeUnavailable || !off.has(id)));
+    p.paused_ids = [...off].filter((id) => ids.has(id));
     p.outlet_ids = outlets.get(p.id) || [];
+    p.options = parseOptions(p.options);
   }
   return { merchants, products };
+}
+
+// Item options: [{name, type: 'one'|'many', choices: [{label, add}]}]
+function parseOptions(raw) {
+  if (!raw) return [];
+  try { const v = typeof raw === 'string' ? JSON.parse(raw) : raw; return Array.isArray(v) ? v : []; } catch { return []; }
+}
+function cleanOptions(v) {
+  const groups = parseOptions(v);
+  if (groups.length > 8) fail(400, 'Too many option groups');
+  return groups.map((g) => {
+    const name = str(g.name, 40);
+    const choices = (Array.isArray(g.choices) ? g.choices : []).slice(0, 30)
+      .map((c) => ({ label: str(c.label, 80), add: money(Math.max(-100000, Math.min(100000, Number(c.add) || 0))) }))
+      .filter((c) => c.label);
+    if (!name || !choices.length) fail(400, 'Each option group needs a name and at least one choice');
+    return { name, type: g.type === 'many' ? 'many' : 'one', choices };
+  });
+}
+// Turns a cart line's picks into a unit price and a label like "Pork · Iced · + Bacon"
+function applyOptions(p, picks) {
+  let price = p.price;
+  const parts = [];
+  const sel = picks && typeof picks === 'object' ? picks : {};
+  p.options.forEach((g, gi) => {
+    const raw = sel[gi];
+    if (g.type === 'one') {
+      const idx = raw === undefined || raw === null ? 0 : int(raw);
+      const c = g.choices[idx];
+      if (!c) fail(400, `Choose a ${g.name.toLowerCase()} for ${p.name}`);
+      price += c.add; parts.push(c.label);
+    } else {
+      const list = [...new Set((Array.isArray(raw) ? raw : []).map(int))];
+      for (const idx of list) {
+        const c = g.choices[idx];
+        if (!c) fail(400, `Invalid ${g.name.toLowerCase()} for ${p.name}`);
+        price += c.add; parts.push(`+ ${c.label}`);
+      }
+    }
+  });
+  return { price: money(price), label: parts.length ? `${p.name} (${parts.join(', ')})` : p.name };
 }
 
 async function saveOutlets(env, productId, ownerId, list) {
@@ -197,8 +247,9 @@ async function priceItems(env, items) {
     if (!m.is_open) fail(400, `${m.name} is not accepting orders right now`);
     if (!groups.has(mid)) groups.set(mid, { merchant: m, lines: [], subtotal: 0 });
     const g = groups.get(mid);
-    g.lines.push({ product_id: p.id, name: p.name, price: p.price, qty });
-    g.subtotal = money(g.subtotal + p.price * qty);
+    const { price, label } = applyOptions(p, it.opts);
+    g.lines.push({ product_id: p.id, name: label, price, qty });
+    g.subtotal = money(g.subtotal + price * qty);
   }
   return [...groups.values()];
 }
@@ -561,10 +612,11 @@ async function route(request, env, url) {
     const price = Number(b.price);
     if (!name || !(price >= 0)) fail(400, 'Name and price are required');
     const row = await env.DB.prepare(
-      `INSERT INTO products (merchant_id, brand_shared, name, description, category, price, image_url, available)
-       VALUES (?,?,?,?,?,?,?,?) RETURNING id`
+      `INSERT INTO products (merchant_id, brand_shared, name, description, category, subcategory, price, image_url, available, options, badge, sort_order)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`
     ).bind(merchantId, b.brand_shared ? 1 : 0, name, str(b.description, 500) || null, str(b.category, 60) || null,
-      money(price), str(b.image_url, 500) || null, b.available === false ? 0 : 1).first();
+      str(b.subcategory, 60) || null, money(price), str(b.image_url, 500) || null, b.available === false ? 0 : 1,
+      JSON.stringify(cleanOptions(b.options)), str(b.badge, 30) || null, int(b.sort_order) || 0).first();
     if (s.role === 'admin' && b.outlet_ids !== undefined) await saveOutlets(env, row.id, merchantId, b.outlet_ids);
     return json({ ok: true, id: row.id });
   }
@@ -576,18 +628,61 @@ async function route(request, env, url) {
     const b = await body(request);
     const price = b.price === undefined ? pr.price : Number(b.price);
     if (!(price >= 0)) fail(400, 'Invalid price');
+    const keep = (k, max) => (b[k] !== undefined ? str(b[k], max) || null : pr[k]);
     await env.DB.prepare(
-      `UPDATE products SET name = ?, description = ?, category = ?, price = ?, image_url = ?, available = ?, brand_shared = ? WHERE id = ?`
-    ).bind(str(b.name, 120) || pr.name, b.description !== undefined ? str(b.description, 500) : pr.description,
-      b.category !== undefined ? str(b.category, 60) : pr.category, money(price),
-      b.image_url !== undefined ? str(b.image_url, 500) : pr.image_url,
+      `UPDATE products SET name = ?, description = ?, category = ?, subcategory = ?, price = ?, image_url = ?, available = ?,
+         brand_shared = ?, options = ?, badge = ?, sort_order = ? WHERE id = ?`
+    ).bind(str(b.name, 120) || pr.name, keep('description', 500), keep('category', 60), keep('subcategory', 60), money(price),
+      keep('image_url', 500),
       b.available === undefined ? pr.available : (b.available ? 1 : 0),
-      b.brand_shared === undefined ? pr.brand_shared : (b.brand_shared ? 1 : 0), pr.id).run();
+      b.brand_shared === undefined ? pr.brand_shared : (b.brand_shared ? 1 : 0),
+      b.options === undefined ? pr.options : JSON.stringify(cleanOptions(b.options)),
+      keep('badge', 30), b.sort_order === undefined ? pr.sort_order : int(b.sort_order) || 0, pr.id).run();
     if (b.outlet_ids !== undefined) {
       if (s.role !== 'admin') fail(403, 'Only admin can choose which other shops sell an item');
       await saveOutlets(env, pr.id, pr.merchant_id, b.outlet_ids);
     }
     return json({ ok: true });
+  }
+
+  // Per-shop availability for one or many items:
+  // available = sold and orderable there; paused = sold there but switched off (e.g. sold out); not_sold = admin removes it
+  if (p === '/api/staff/products/availability' && m === 'POST') {
+    const s = await requireStaff(request, env, ['admin', 'merchant']);
+    const b = await body(request);
+    const mid = int(b.merchant_id);
+    const state = ['available', 'paused', 'not_sold'].includes(b.state) ? b.state : fail(400, 'Invalid state');
+    if (!canActOnMerchant(s, mid)) fail(403, 'You can only change items for your own shop');
+    if (state === 'not_sold' && s.role !== 'admin') fail(403, 'Only admin can stop a shop from selling an item');
+    if (!(await env.DB.prepare('SELECT id FROM merchants WHERE id = ?').bind(mid).first())) fail(404, 'Shop not found');
+    const ids = [...new Set((Array.isArray(b.product_ids) ? b.product_ids : []).map(int).filter(Boolean))].slice(0, 500);
+    if (!ids.length) fail(400, 'Choose at least one item');
+    const { merchants, products } = await loadCatalog(env, true);
+    const byId = new Map(products.map((x) => [x.id, x]));
+    const mm = merchants.find((x) => x.id === mid);
+    const stmts = [];
+    let changed = 0;
+    for (const id of ids) {
+      const pr = byId.get(id);
+      if (!pr) continue;
+      const soldThere = pr.merchant_ids.includes(mid);
+      const viaOwnBrand = pr.merchant_id === mid || (pr.brand_shared && merchants.find((x) => x.id === pr.merchant_id)?.brand === mm.brand);
+      if (state === 'available') {
+        if (!soldThere && s.role !== 'admin') continue; // shops can only switch on what they already sell
+        if (!soldThere) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_outlets (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
+        stmts.push(env.DB.prepare('DELETE FROM product_hidden WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+      } else if (state === 'paused') {
+        if (!soldThere) continue;
+        stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_hidden (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
+      } else {
+        stmts.push(env.DB.prepare('DELETE FROM product_outlets WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+        if (viaOwnBrand) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_hidden (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
+        else stmts.push(env.DB.prepare('DELETE FROM product_hidden WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+      }
+      changed++;
+    }
+    if (stmts.length) await env.DB.batch(stmts);
+    return json({ ok: true, changed });
   }
 
   // ---------- staff: store settings
