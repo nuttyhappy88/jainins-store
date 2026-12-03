@@ -36,3 +36,4 @@ UPDATE merchants SET tagline = 'Bouquets and arrangements for every occasion', h
 -- Jainin's Cafe logo (served from /brand)
 UPDATE merchants SET logo_url = '/brand/jainins-cafe-256.png' WHERE slug IN ('cafe-siquijor', 'cafe-sanjuan');
 UPDATE merchants SET logo_url = '/brand/jainins-cakes-256.png' WHERE slug IN ('cakes-pangi', 'cakes-larena');
+UPDATE merchants SET logo_url = '/brand/jainins-bistro-256.png' WHERE slug = 'bistro';
