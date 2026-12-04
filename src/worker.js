@@ -2,9 +2,11 @@
 // Static files in /public are served by Workers Static Assets; everything under /api/* lands here.
 
 const SESSION_DAYS = 30;
-const BISTRO_PRICE_PER_PAX = 450;
-const BISTRO_MIN_PAX = 30;
-const BISTRO_MIN_DAYS_AHEAD = 3;
+const BISTRO_PRICE_PER_PAX = 450;   // buffet setup
+const BISTRO_MIN_PAX = 30;          // buffet setup
+const BISTRO_MIN_DAYS_AHEAD = 3;    // buffet setup
+const TABLE_MIN_PAX = 10;           // group table reservation
+const BISTRO_DEFAULT_HOURS = ['11:00', '21:00'];
 
 const ORDER_STATUSES = ['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'];
 const PAYMENT_STATUSES = ['unpaid', 'pending_verification', 'verified', 'rejected'];
@@ -581,28 +583,44 @@ async function route(request, env, url) {
   }
 
   // ---------- Bistro reservations
+  // Bistro reservations: a table for a group (10+), or a buffet setup (30+, ₱450 per person, 3 days ahead)
   if (p === '/api/reservations' && m === 'POST') {
     const u = await requireCustomer(request, env);
     const b = await body(request);
     const bistro = await env.DB.prepare(`SELECT * FROM merchants WHERE kind = 'bistro' AND id = ?`).bind(int(b.merchant_id)).first()
       || await env.DB.prepare(`SELECT * FROM merchants WHERE kind = 'bistro' ORDER BY id LIMIT 1`).first();
     if (!bistro) fail(400, 'Reservations are not available');
+    const kind = b.kind === 'buffet' ? 'buffet' : 'table';
+    const minPax = kind === 'buffet' ? BISTRO_MIN_PAX : TABLE_MIN_PAX;
+    const eventName = str(b.event_name, 120);
+    if (!eventName) fail(400, 'Give your event a name, e.g. "Ana\'s birthday dinner"');
     const pax = int(b.pax);
-    if (!pax || pax < BISTRO_MIN_PAX) fail(400, `Minimum of ${BISTRO_MIN_PAX} guests`);
+    if (!pax || pax < minPax) fail(400, `${kind === 'buffet' ? 'Buffet setups' : 'Group reservations'} are for at least ${minPax} guests`);
     if (pax > 1000) fail(400, 'Please message the Bistro for very large events');
     const date = str(b.event_date, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'Choose an event date');
-    const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10); // Manila
-    const minDate = new Date(Date.parse(today) + BISTRO_MIN_DAYS_AHEAD * 86400e3).toISOString().slice(0, 10);
-    if (date < minDate) fail(400, `Reservations must be made at least ${BISTRO_MIN_DAYS_AHEAD} days ahead (earliest: ${minDate})`);
-    const time = str(b.event_time, 10);
-    if (!/^\d{2}:\d{2}$/.test(time)) fail(400, 'Choose an event time');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'Choose a date');
+    const time = str(b.event_time, 5);
+    if (!HM.test(time)) fail(400, 'Choose a time');
+    const at = manilaAt(`${date}T${time}`);
+    if (!at || at.ts < Date.now() + 60 * 60e3) fail(400, 'Choose a date and time at least 1 hour from now');
+    if (at.ts > Date.now() + 365 * 86400e3) fail(400, 'Reservations can be made up to a year ahead');
+    const hours = parseJson(bistro.hours_json, null);
+    const day = hours ? hours[at.day] : BISTRO_DEFAULT_HOURS;
+    if (!day || time < day[0] || time >= day[1]) {
+      fail(400, day ? `The Bistro is open ${to12(day[0])} to ${to12(day[1])} on that day. Choose a time in those hours.` : 'The Bistro is closed on that day');
+    }
+    if (kind === 'buffet') {
+      const today = manilaNow().date;
+      const minDate = new Date(Date.parse(today) + BISTRO_MIN_DAYS_AHEAD * 86400e3).toISOString().slice(0, 10);
+      if (date < minDate) fail(400, `Buffet setups must be booked at least ${BISTRO_MIN_DAYS_AHEAD} days ahead (earliest: ${minDate})`);
+    }
+    const perPax = kind === 'buffet' ? BISTRO_PRICE_PER_PAX : 0;
     const code = randomCode('RS');
     await env.DB.prepare(
-      `INSERT INTO reservations (code, customer_id, merchant_id, event_date, event_time, pax, package, price_per_pax, total, notes)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`
-    ).bind(code, u.id, bistro.id, date, time, pax, 'buffet', BISTRO_PRICE_PER_PAX, pax * BISTRO_PRICE_PER_PAX, str(b.notes, 1000) || null).run();
-    return json({ ok: true, code, total: pax * BISTRO_PRICE_PER_PAX });
+      `INSERT INTO reservations (code, customer_id, merchant_id, kind, event_name, event_date, event_time, pax, package, price_per_pax, total, notes)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(code, u.id, bistro.id, kind, eventName, date, time, pax, kind === 'buffet' ? 'buffet' : 'table', perPax, pax * perPax, str(b.notes, 1000) || null).run();
+    return json({ ok: true, code, kind, total: pax * perPax });
   }
 
   if (p === '/api/my/reservations' && m === 'GET') {

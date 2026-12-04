@@ -497,9 +497,9 @@ async function renderReservations(view) {
       <thead><tr><th>Code</th><th>Event</th><th>Guest</th><th>Pax</th><th>Total</th><th>Status</th></tr></thead>
       <tbody>${reservations.map((r) => `<tr>
         <td><b>${esc(r.code)}</b><div class="muted small">${when(r.created_at)}</div></td>
-        <td>${esc(r.event_date)} ${esc(r.event_time)}${r.notes ? `<div class="muted small">${esc(r.notes)}</div>` : ''}</td>
+        <td><b>${esc(r.event_name || '')}</b> <span class="pill">${r.kind === 'buffet' ? 'Buffet' : 'Table'}</span><div>${esc(r.event_date)} ${esc(r.event_time)}</div>${r.notes ? `<div class="muted small">${esc(r.notes)}</div>` : ''}</td>
         <td>${esc(r.customer_name)}<div class="muted small">${esc(r.mobile || r.email || '')}</div></td>
-        <td>${r.pax}</td><td class="price">${peso(r.total)}</td>
+        <td>${r.pax}</td><td class="price">${r.total ? peso(r.total) : '—'}</td>
         <td><select data-r="${r.id}" style="width:auto">${['pending', 'confirmed', 'downpayment_paid', 'completed', 'cancelled'].map((s) => `<option value="${s}" ${s === r.status ? 'selected' : ''}>${label(s)}</option>`).join('')}</select></td></tr>`).join('')
         || '<tr><td colspan="6" class="muted">No reservations yet.</td></tr>'}</tbody></table></div>`;
   $$('[data-r]', view).forEach((s) => s.onchange = async () => {

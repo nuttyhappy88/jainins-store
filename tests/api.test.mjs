@@ -7,6 +7,8 @@ const root = new URL('../', import.meta.url);
 const DB = makeD1(readFileSync(new URL('schema.sql', root), 'utf8'), readFileSync(new URL('seed.sql', root), 'utf8'));
 const kv = new Map();
 const MEDIA_KV = { put: async (k, v, o) => kv.set(k, { v: new Uint8Array(v), m: o?.metadata }), getWithMetadata: async (k) => { const e = kv.get(k); return e ? { value: new Blob([e.v]).stream(), metadata: e.m } : { value: null, metadata: null }; } };
+// opening hours depend on the clock; tests that need them set their own
+await DB.prepare("UPDATE merchants SET hours_json = NULL").run();
 const env = { DB, SETUP_KEY: 'test-key', MEDIA_KV };
 
 let lastJar = null;
@@ -113,11 +115,19 @@ r = await cust('GET', '/api/my/messages/assistant'); assert.equal(r.messages[1].
 
 // reservations
 const fmt = (d) => new Date(Date.now() + 8 * 3600e3 + d * 86400e3).toISOString().slice(0, 10);
-assert.equal((await cust('POST', '/api/reservations', { pax: 29, event_date: fmt(10), event_time: '18:00' })).status, 400);
-assert.equal((await cust('POST', '/api/reservations', { pax: 40, event_date: fmt(2), event_time: '18:00' })).status, 400);
-r = await cust('POST', '/api/reservations', { pax: 40, event_date: fmt(3), event_time: '18:00' });
+const ev = { event_name: 'Team dinner' };
+assert.equal((await cust('POST', '/api/reservations', { ...ev, pax: 9, event_date: fmt(2), event_time: '18:00' })).status, 400, 'table min 10');
+assert.equal((await cust('POST', '/api/reservations', { pax: 12, event_date: fmt(2), event_time: '18:00' })).status, 400, 'event name required');
+assert.equal((await cust('POST', '/api/reservations', { ...ev, pax: 12, event_date: fmt(2), event_time: '10:30' })).status, 400, 'before 11 AM');
+assert.equal((await cust('POST', '/api/reservations', { ...ev, pax: 12, event_date: fmt(2), event_time: '21:00' })).status, 400, 'after closing');
+assert.equal((await cust('POST', '/api/reservations', { ...ev, pax: 12, event_date: fmt(-1), event_time: '18:00' })).status, 400, 'past');
+r = await cust('POST', '/api/reservations', { ...ev, pax: 12, event_date: fmt(1), event_time: '19:30' });
+assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.kind, 'table'); assert.equal(r.total, 0);
+assert.equal((await cust('POST', '/api/reservations', { ...ev, kind: 'buffet', pax: 29, event_date: fmt(10), event_time: '18:00' })).status, 400);
+assert.equal((await cust('POST', '/api/reservations', { ...ev, kind: 'buffet', pax: 40, event_date: fmt(2), event_time: '18:00' })).status, 400);
+r = await cust('POST', '/api/reservations', { ...ev, kind: 'buffet', pax: 40, event_date: fmt(3), event_time: '18:00' });
 assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.total, 18000);
-r = await bistroStaff('GET', '/api/staff/reservations'); assert.equal(r.reservations.length, 1);
+r = await bistroStaff('GET', '/api/staff/reservations'); assert.equal(r.reservations.length, 2); assert.ok(r.reservations.every((x) => x.event_name === 'Team dinner'));
 assert.equal((await cafe2('GET', '/api/staff/reservations')).reservations.length, 0);
 assert.equal((await bistroStaff('POST', `/api/staff/reservations/${r.reservations[0].id}/status`, { status: 'downpayment_paid' })).ok, true);
 
@@ -165,7 +175,15 @@ assert.deepEqual(r.products.find((p) => p.id === ube.id).merchant_ids, [1, 3, 4]
 // bistro menu: options priced on the server, categories in menu order, best sellers
 r = await cust('GET', '/api/catalog');
 const bistroItems = r.products.filter((p) => p.merchant_id === 5 && p.sort_order >= 100 && p.sort_order < 500);
-assert.equal(bistroItems.length, 130);
+assert.equal(bistroItems.length, 71, 'bistro food (drinks now belong to the cafe)');
+assert.ok(bistroItems.every((p) => p.merchant_ids.includes(1)), 'Cafe Siquijor has the same menu');
+const drinks = r.products.filter((p) => p.category === 'Drinks');
+assert.ok(drinks.length > 59 && drinks.every((p) => p.merchant_id === 1 && [1, 2, 5, 7].every((m) => p.merchant_ids.includes(m))), 'drinks at every cafe and the Bistro');
+const bf = r.products.find((p) => p.name === 'Tapsilog');
+assert.deepEqual(bf.merchant_ids, [1, 2, 7], 'breakfast not at the Bistro');
+assert.equal(bf.schedule_text, 'Available daily 6:00 AM–10:00 AM');
+assert.ok(r.products.find((p) => p.name === 'Leche Flan').merchant_ids.includes(5));
+assert.equal(r.products.find((p) => p.name === 'Classic Tea').options[0].choices.length, 2);
 assert.equal(bistroItems[0].category, 'Set Meal');
 const pansit = r.products.find((p) => p.name === 'Pansit Guisado');
 assert.deepEqual(pansit.options[0].choices.map((c) => c.label), ['Plain', 'Pork', 'Chicken']);
@@ -200,7 +218,7 @@ assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant
 await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'available' });
 assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id], state: 'not_sold' })).changed, 1);
 r = await cust('GET', '/api/catalog');
-assert.deepEqual(r.products.find((p) => p.id === pansit.id).merchant_ids, [5]);
+assert.deepEqual(r.products.find((p) => p.id === pansit.id).merchant_ids, [1, 5]);
 assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [1, 2, 5, 7]);
 // cakes: stop selling at Pangi (own brand) hides it there only
 const cake = r.products.find((p) => p.name === 'Carrot Cake');

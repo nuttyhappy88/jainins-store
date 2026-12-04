@@ -208,8 +208,8 @@ function renderHome(view) {
     </section>
 
     ${bistro ? `<section class="promo" data-theme="bistro">
-      <div><h2>Planning a party?</h2><p>Buffet at Jainin's Bistro: ₱450 per person, minimum 30 guests, book at least 3 days ahead.</p></div>
-      <a class="btn alt" href="#/reserve">${icon('calendar', 18)} Book the Bistro</a>
+      <div><h2>Celebrating with a group?</h2><p>Reserve a table at Jainin's Bistro for 10 or more guests. Open daily, 11:00 AM to 9:00 PM.</p></div>
+      <a class="btn alt" href="#/reserve">${icon('calendar', 18)} Reserve a table</a>
     </section>` : ''}
 
     <section class="section">
@@ -277,7 +277,7 @@ function renderStore(view, id) {
 
     ${m.is_open ? '' : `<div class="panel warn" style="margin-bottom:var(--space-4)"><b>Not taking online orders right now.</b> You can still browse the menu or send ${esc(m.name)} a message.</div>`}
     ${m.kind === 'bistro' ? `<div class="panel row between" style="margin-bottom:var(--space-4)">
-      <div><b>Book the Bistro for your event</b><p class="muted small">Buffet ₱450 per person · minimum 30 guests · at least 3 days ahead</p></div>
+      <div><b>Reserve a table for your group</b><p class="muted small">10 or more guests · 11:00 AM to 9:00 PM · buffet setups for 30+</p></div>
       <a class="btn alt" href="#/reserve">${icon('calendar', 18)} Reserve</a></div>` : ''}
 
     <div class="menu-bar">
@@ -598,8 +598,8 @@ async function renderOrders(view) {
     ${reservations.length ? `<section class="section" data-theme="bistro"><div class="section-head"><h2>Bistro reservations</h2></div>
       <div class="stack">${reservations.map((r) => `
         <div class="card row between"><div class="row" style="gap:var(--space-3)"><span class="logo-badge" style="width:44px;height:44px;border-radius:14px">${icon('calendar', 22)}</span>
-          <div><b>Buffet for ${r.pax} guests</b><div class="muted small">${esc(r.code)} · ${esc(r.event_date)} at ${esc(r.event_time)}</div></div></div>
-          <div class="row" style="gap:var(--space-2)">${pill(r.status)} <b class="price">${peso(r.total)}</b></div></div>`).join('')}</div></section>` : ''}`;
+          <div><b>${esc(r.event_name || (r.kind === 'buffet' ? 'Buffet' : 'Table'))}</b><div class="muted small">${r.kind === 'buffet' ? 'Buffet' : 'Table'} for ${r.pax} · ${esc(r.event_date)} at ${esc(time12(r.event_time))} · ${esc(r.code)}</div></div></div>
+          <div class="row" style="gap:var(--space-2)">${pill(r.status)}${r.total ? ` <b class="price">${peso(r.total)}</b>` : ''}</div></div>`).join('')}</div></section>` : ''}`;
 
   $$('[data-pay]', view).forEach((f) => onSubmit(f, async (d) => {
     await api(`/api/my/orders/${encodeURIComponent(f.dataset.pay)}/payment`, { body: d });
@@ -653,46 +653,91 @@ async function renderMessages(view, key) {
 }
 
 // ---------------------------------------------------------------- Bistro reservation
+const RES_KINDS = {
+  table: { label: 'Table for a group', min: 10, step: 1, perPax: 0, daysAhead: 0 },
+  buffet: { label: 'Buffet setup', min: 30, step: 5, perPax: 450, daysAhead: 3 },
+};
+const time12 = (hm) => { if (!/^\d{2}:\d{2}$/.test(hm || '')) return hm || ''; const [h, m] = hm.split(':').map(Number); return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+
 function renderReserve(view) {
   const bistro = state.catalog.merchants.find((m) => m.kind === 'bistro');
-  const min = new Date(Date.now() + 8 * 3600e3 + 3 * 86400e3).toISOString().slice(0, 10);
+  const week = bistro?.hours_week || null;
+  const hoursFor = (dateStr) => {
+    if (!week) return ['11:00', '21:00'];
+    const day = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
+    return week[day] || null;
+  };
+  const dayStr = (plus) => new Date(Date.now() + 8 * 3600e3 + plus * 86400e3).toISOString().slice(0, 10);
+  let kind = 'table';
   view.innerHTML = `
     <section class="store-hero" style="min-height:200px">
       <a class="back" href="#/" aria-label="Home">${icon('left', 20)}</a>
-      <div><h1 class="t-display">Book Jainin's Bistro</h1><p>Buffet events and catering</p></div>
+      <div><h1 class="t-display">Reserve at Jainin's Bistro</h1><p>Tables for groups, and buffet setups for events</p></div>
     </section>
     <div class="grid wide" style="margin-top:var(--space-5);align-items:start">
-      <div class="panel stack">
-        <b>Before you book</b>
-        <div class="row" style="gap:var(--space-2)">${icon('wallet', 18)} Buffet setup ₱450 per person</div>
-        <div class="row" style="gap:var(--space-2)">${icon('users', 18)} Minimum of 30 guests</div>
-        <div class="row" style="gap:var(--space-2)">${icon('calendar', 18)} Book at least 3 days ahead</div>
-        <p class="muted small">The down payment can be made at any Jainin's branch.</p>
-      </div>
+      <div class="panel stack" id="rs-info"></div>
       <form class="card stack" id="rs">
+        <div><label>Type of reservation</label>
+          <div class="chips" role="radiogroup">${Object.entries(RES_KINDS).map(([k, v]) => `<button type="button" class="chip ${k === kind ? 'on' : ''}" data-kind="${k}" role="radio" aria-checked="${k === kind}">${v.label}</button>`).join('')}</div></div>
+        <div><label for="ev">Event name</label><input id="ev" name="event_name" maxlength="120" required placeholder="e.g. Ana's 30th birthday dinner"></div>
         <div class="two">
-          <div><label for="d">Event date</label><input id="d" type="date" name="event_date" min="${min}" required>
-            <p class="muted small" style="margin-top:4px">Earliest date: ${esc(min)} (3 days from today)</p></div>
-          <div><label for="t">Start time</label><input id="t" type="time" name="event_time" required></div>
+          <div><label for="d">Date</label><input id="d" type="date" name="event_date" required>
+            <p class="muted small" style="margin-top:4px" id="d-help"></p></div>
+          <div><label for="t">Time</label><input id="t" type="time" name="event_time" min="11:00" max="20:59" step="900" required>
+            <p class="muted small" style="margin-top:4px" id="t-help">Between 11:00 AM and 9:00 PM</p></div>
         </div>
         <div><label>Guests</label>
           <div class="row between">
-            <div class="stepper"><button type="button" id="px-dec" aria-label="Fewer guests">${icon('minus', 18)}</button><span id="px-v">30</span><button type="button" class="plus" id="px-inc" aria-label="More guests">${icon('plus', 18)}</button></div>
-            <input type="number" name="pax" id="pax" min="30" value="30" required style="width:110px" aria-label="Number of guests">
+            <div class="stepper"><button type="button" id="px-dec" aria-label="Fewer guests">${icon('minus', 18)}</button><span id="px-v">10</span><button type="button" class="plus" id="px-inc" aria-label="More guests">${icon('plus', 18)}</button></div>
+            <input type="number" name="pax" id="pax" min="10" value="10" required style="width:110px" aria-label="Number of guests">
           </div></div>
-        <div><label for="n">Occasion and requests</label><textarea id="n" name="notes" rows="3" placeholder="Birthday, wedding, menu preferences"></textarea></div>
-        <div class="row between"><span class="muted">Estimated total</span><b class="price" style="font-size:20px" id="est">${peso(30 * 450)}</b></div>
+        <div><label for="n">Requests</label><textarea id="n" name="notes" rows="3" placeholder="Seating, cake, decorations, menu preferences"></textarea></div>
+        <div class="row between" id="est-row"><span class="muted">Estimated total</span><b class="price" style="font-size:20px" id="est"></b></div>
         <button class="btn lg block" type="submit">${state.user ? 'Request reservation' : 'Sign in to reserve'}</button>
       </form>
     </div>`;
-  const pax = $('#pax');
-  const sync = () => { const n = Math.max(0, Number(pax.value) || 0); $('#px-v').textContent = n; $('#est').textContent = peso(n * 450); };
+  const pax = $('#pax'), date = $('#d'), time = $('#t');
+  const cfg = () => RES_KINDS[kind];
+  const sync = () => {
+    const c = cfg();
+    const n = Math.max(0, Number(pax.value) || 0);
+    $('#px-v').textContent = n;
+    $('#est-row').hidden = !c.perPax;
+    $('#est').textContent = peso(n * c.perPax);
+    const h = date.value ? hoursFor(date.value) : (week ? null : ['11:00', '21:00']);
+    if (date.value && !h) { $('#t-help').textContent = 'The Bistro is closed on that day'; }
+    else if (h) { time.min = h[0]; const [hh, mm] = h[1].split(':').map(Number); const last = hh * 60 + mm - 1; time.max = `${String(Math.floor(last / 60)).padStart(2, '0')}:${String(last % 60).padStart(2, '0')}`; $('#t-help').textContent = `Between ${time12(h[0])} and ${time12(h[1])}`; }
+  };
+  const setKind = (k) => {
+    kind = k;
+    const c = cfg();
+    $$('[data-kind]', view).forEach((b) => { const on = b.dataset.kind === k; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
+    pax.min = c.min;
+    if ((Number(pax.value) || 0) < c.min) pax.value = c.min;
+    date.min = dayStr(c.daysAhead);
+    if (date.value && date.value < date.min) date.value = '';
+    $('#d-help').textContent = c.daysAhead ? `Book at least ${c.daysAhead} days ahead (earliest ${date.min})` : '';
+    $('#rs-info').innerHTML = `<b>Before you book</b>
+      ${k === 'table' ? `
+        <div class="row" style="gap:var(--space-2)">${icon('users', 18)} For groups of 10 or more</div>
+        <div class="row" style="gap:var(--space-2)">${icon('clock', 18)} Open daily, 11:00 AM to 9:00 PM</div>
+        <div class="row" style="gap:var(--space-2)">${icon('wallet', 18)} <span>No reservation fee. Order from the menu on the day.</span></div>
+        <p class="muted small">The Bistro will message you to confirm your table.</p>` : `
+        <div class="row" style="gap:var(--space-2)">${icon('wallet', 18)} Buffet setup ₱450 per person</div>
+        <div class="row" style="gap:var(--space-2)">${icon('users', 18)} Minimum of 30 guests</div>
+        <div class="row" style="gap:var(--space-2)">${icon('calendar', 18)} Book at least 3 days ahead</div>
+        <p class="muted small">The down payment can be made at any Jainin's branch.</p>`}`;
+    sync();
+  };
+  $$('[data-kind]', view).forEach((b) => { b.onclick = () => setKind(b.dataset.kind); });
   pax.addEventListener('input', sync);
-  $('#px-dec').onclick = () => { pax.value = Math.max(30, (Number(pax.value) || 30) - 5); sync(); };
-  $('#px-inc').onclick = () => { pax.value = (Number(pax.value) || 30) + 5; sync(); };
+  date.addEventListener('input', sync);
+  $('#px-dec').onclick = () => { pax.value = Math.max(cfg().min, (Number(pax.value) || cfg().min) - cfg().step); sync(); };
+  $('#px-inc').onclick = () => { pax.value = (Number(pax.value) || cfg().min) + cfg().step; sync(); };
+  setKind('table');
   onSubmit($('#rs'), async (d) => {
     if (!state.user) { sessionStorage.setItem('jn_after_login', '#/reserve'); location.hash = '#/account'; return; }
-    const r = await api('/api/reservations', { body: { ...d, merchant_id: bistro?.id } });
+    const r = await api('/api/reservations', { body: { ...d, kind, merchant_id: bistro?.id } });
     toast(`Reservation ${r.code} sent. The Bistro will confirm with you.`);
     location.hash = '#/orders';
   });
