@@ -47,9 +47,9 @@ async function cancelOrder(env, o, { by, actor, reason, staffId }) {
   }
   return refund;
 }
-const PAYMENT_METHODS = ['gcash', 'maya', 'bank', 'cod', 'pay_at_branch'];
+const PAYMENT_METHODS = ['gcash', 'qrph', 'maya', 'bank', 'cod', 'pay_at_branch'];
 // stored method (DB constraint) and the channel shown to people
-const PAY_CHANNEL = { gcash: ['gcash', 'GCash'], maya: ['gcash', 'Maya'], bank: ['bank', 'Bank transfer'], cod: ['cod', 'Cash on delivery'], pay_at_branch: ['pay_at_branch', 'Pay at branch'] };
+const PAY_CHANNEL = { gcash: ['gcash', 'GCash'], qrph: ['gcash', 'QR Ph'], maya: ['gcash', 'Maya'], bank: ['bank', 'Bank transfer'], cod: ['cod', 'Cash on delivery'], pay_at_branch: ['pay_at_branch', 'Pay at branch'] };
 const RESERVATION_STATUSES = ['pending', 'confirmed', 'downpayment_paid', 'completed', 'cancelled'];
 
 export default {
@@ -444,7 +444,7 @@ async function insertOrder(env, g, o) {
     env.DB.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?,?,?,?,?)')
       .bind(res.id, l.product_id, l.name, l.price, l.qty)));
   await logEvent(env, res.id, o.staff_id ? (o.actor || 'Admin') : o.customer_name, o.staff_id ? 'Order placed for the customer' : `Order placed${o.payment_ref ? ` · payment ref ${o.payment_ref}` : ''}`);
-  return { id: res.id, code, merchant: g.merchant.name, total: money(g.subtotal + fee), payment_info: g.merchant.payment_info };
+  return { id: res.id, code, merchant: g.merchant.name, total: money(g.subtotal + fee), payment_info: g.merchant.payment_info, gcash_number: g.merchant.gcash_number, gcash_name: g.merchant.gcash_name, qr_url: g.merchant.qr_url };
 }
 
 function readOrderOptions(b) {
@@ -604,7 +604,7 @@ async function route(request, env, url) {
   if (p === '/api/my/orders' && m === 'GET') {
     const u = await requireCustomer(request, env);
     const rows = (await env.DB.prepare(
-      `SELECT o.*, m.name AS merchant_name, m.payment_info FROM orders o JOIN merchants m ON m.id = o.merchant_id
+      `SELECT o.*, m.name AS merchant_name, m.payment_info, m.gcash_number, m.gcash_name, m.qr_url FROM orders o JOIN merchants m ON m.id = o.merchant_id
         WHERE o.customer_id = ? ORDER BY o.id DESC LIMIT 100`).bind(u.id).all()).results;
     const items = rows.length ? (await env.DB.prepare(
       `SELECT * FROM order_items WHERE order_id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map((r) => r.id)).all()).results : [];
@@ -617,7 +617,7 @@ async function route(request, env, url) {
     const b = await body(request);
     const ref = str(b.payment_ref, 80);
     if (!ref) fail(400, 'Enter the payment reference number');
-    const [method, channel] = PAY_CHANNEL[b.payment_method === 'bank' ? 'bank' : b.payment_method === 'maya' ? 'maya' : 'gcash'];
+    const [method, channel] = PAY_CHANNEL[['bank', 'maya', 'qrph'].includes(b.payment_method) ? b.payment_method : 'gcash'];
     const o = await env.DB.prepare('SELECT * FROM orders WHERE code = ? AND customer_id = ?').bind(match[1], u.id).first();
     if (!o) fail(404, 'Order not found');
     if (o.status === 'cancelled') fail(400, 'This order was cancelled, so no payment is needed');
@@ -979,13 +979,15 @@ async function route(request, env, url) {
       return v;
     };
     await env.DB.prepare(`UPDATE merchants SET phone = ?, payment_info = ?, is_open = ?, delivery_fee = ?,
-        tagline = ?, hours = ?, cover_url = ?, logo_url = ?, address = ?, hours_json = ?, delivery_zones = ? WHERE id = ?`)
+        tagline = ?, hours = ?, cover_url = ?, logo_url = ?, address = ?, hours_json = ?, delivery_zones = ?,
+        gcash_number = ?, gcash_name = ?, qr_url = ? WHERE id = ?`)
       .bind(keep('phone', 40), keep('payment_info', 500),
         b.is_open === undefined ? cur.is_open : (b.is_open ? 1 : 0),
         b.delivery_fee === undefined ? cur.delivery_fee : money(Math.max(0, Number(b.delivery_fee) || 0)),
         keep('tagline', 140), keep('hours', 120), url('cover_url'), url('logo_url'), keep('address', 200),
         b.hours_week === undefined ? cur.hours_json : JSON.stringify(cleanHours(b.hours_week)),
-        b.delivery_zones === undefined ? cur.delivery_zones : JSON.stringify(cleanZones(b.delivery_zones)), mid).run();
+        b.delivery_zones === undefined ? cur.delivery_zones : JSON.stringify(cleanZones(b.delivery_zones)),
+        keep('gcash_number', 30), keep('gcash_name', 80), url('qr_url'), mid).run();
     return json({ ok: true });
   }
 

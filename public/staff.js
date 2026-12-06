@@ -757,7 +757,11 @@ async function renderSettings(view) {
         <div class="field"><label>Delivery fee (₱) <span class="muted small">(used when no delivery areas are listed)</span></label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
         <div class="field"><label>Delivery areas <span class="muted small">(one per line: <code>Area = fee</code>; leave empty to deliver anywhere at the fee above)</span></label>
           <textarea name="zones" rows="3" placeholder="Poblacion = 40&#10;Larena = 120">${esc((m.delivery_zones || []).map((z) => `${z.area} = ${z.fee}`).join('\n'))}</textarea></div>
-        <div class="field"><label>Payment details shown to customers</label><textarea name="payment_info" rows="2" placeholder="GCash 09xx… (Name)">${esc(m.payment_info || '')}</textarea></div>
+        <h3 style="margin-top:.5rem">Payments</h3>
+        <div class="two"><div class="field"><label>GCash number</label><input name="gcash_number" inputmode="tel" maxlength="30" value="${esc(m.gcash_number || '')}" placeholder="09xx-xxx-xxxx"></div>
+          <div class="field"><label>GCash account name</label><input name="gcash_name" maxlength="80" value="${esc(m.gcash_name || '')}"></div></div>
+        <div style="margin-bottom:.5rem">${photoField('qr_url', 'QR Ph code (customers scan it to pay)', m.qr_url)}</div>
+        <div class="field"><label>Bank or other payment details</label><textarea name="payment_info" rows="2" placeholder="BPI 1234-5678-90 · Jainin's Cafe">${esc(m.payment_info || '')}</textarea></div>
         <button class="btn" type="submit">Save</button></form>`).join('')}
       ${S.me.role === 'assistant' ? '' : ''}
       <form class="card" id="pw"><h3>Change my password</h3>
@@ -777,7 +781,8 @@ async function renderSettings(view) {
       });
       await api(`/api/staff/merchants/${f.dataset.m}`, { method: 'PUT', body: {
         is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee), tagline: d.tagline, hours: d.hours, address: d.address,
-        cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, payment_info: d.payment_info, hours_week, delivery_zones } });
+        cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, payment_info: d.payment_info, hours_week, delivery_zones,
+        gcash_number: d.gcash_number, gcash_name: d.gcash_name, qr_url: d.qr_url } });
       toast('Saved');
     });
   });

@@ -34,6 +34,9 @@ CREATE TABLE merchants (
   logo_url      TEXT,
   address       TEXT,
   hours_json    TEXT,                     -- {"0":["07:00","21:00"] | null, ... "6": ...}; empty = not enforced
+  gcash_number  TEXT,
+  gcash_name    TEXT,
+  qr_url        TEXT,
   delivery_zones TEXT                     -- [{area, fee}]; empty = flat delivery_fee
 );
 

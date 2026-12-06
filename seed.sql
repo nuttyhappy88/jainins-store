@@ -348,3 +348,7 @@ INSERT INTO products (merchant_id, brand_shared, name, description, category, su
 INSERT OR IGNORE INTO product_outlets (product_id, merchant_id)
   SELECT p.id, (SELECT id FROM merchants WHERE slug = 'bistro') FROM products p
   WHERE p.merchant_id = (SELECT id FROM merchants WHERE slug = 'cafe-siquijor') AND p.name IN ('Halo-Halo', 'Pour Over Coffee', 'Iced Lemon Tea', 'Leche Flan', 'Mango Float', 'Cassava Cake', 'Egg Pie', 'Chocolate Mousse', 'Classic Tiramisu', 'Biscoff Cheesecake (slice)', 'Oreo Cheesecake (slice)', 'Matcha Cheesecake (slice)', 'Strawberry Cheesecake (slice)', 'Mango Cheesecake (slice)', 'Blueberry Cheesecake (slice)', 'Coke Regular Can', 'Coke Zero Can', 'Sprite Can', 'Royal Can', 'San Mig Light', 'Sparkling Water', 'Nature''s Spring 400ml', 'Nature''s Spring 1L');
+
+-- 0010 payment details
+UPDATE merchants SET gcash_number = '0906-562-6018', gcash_name = 'Josephine Chan', qr_url = '/pay/qrph-jainins.webp';
+UPDATE merchants SET payment_info = NULL WHERE payment_info LIKE '%(set in dashboard)%';

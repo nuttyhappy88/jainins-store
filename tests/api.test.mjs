@@ -361,4 +361,22 @@ assert.equal((await worker.fetch(new Request('https://x.test/media/../secret'), 
   const supSelfDemote = await admin('PUT', `/api/staff/users/${supId}`, { role: 'admin' });
   assert.equal(supSelfDemote.status, 403, 'owner was demoted, so can no longer change admins');
 }
+
+// ---- QR Ph payments and shop payment details
+{
+  const cat = await cust('GET', '/api/catalog');
+  const m1 = cat.merchants.find((m) => m.id === 1);
+  assert.equal(m1.gcash_number, '0906-562-6018'); assert.equal(m1.qr_url, '/pay/qrph-jainins.webp');
+  const latte = cat.products.find((p) => p.name === 'Cafe Latte');
+  r = await cust('POST', '/api/checkout', { items: [{ product_id: latte.id, merchant_id: 1, qty: 1, opts: { 0: 0 } }], fulfillment: 'pickup', payment_method: 'qrph' });
+  assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.orders[0].qr_url, '/pay/qrph-jainins.webp');
+  const mine = (await cust('GET', '/api/my/orders')).orders.find((o) => o.code === r.orders[0].code);
+  assert.equal(mine.payment_channel, 'QR Ph'); assert.equal(mine.payment_status, 'unpaid'); assert.equal(mine.gcash_name, 'Josephine Chan');
+  assert.equal((await cust('POST', `/api/my/orders/${mine.code}/payment`, { payment_method: 'qrph', payment_ref: 'QR-7788' })).ok, true);
+  const after = (await cust('GET', '/api/my/orders')).orders.find((o) => o.code === mine.code);
+  assert.equal(after.payment_channel, 'QR Ph'); assert.equal(after.payment_status, 'pending_verification');
+  assert.equal((await admin('PUT', '/api/staff/merchants/3', { gcash_number: '0917-000-1111', gcash_name: 'Pangi Shop', qr_url: 'javascript:alert(1)' })).status, 400, 'unsafe QR link refused');
+  assert.equal((await admin('PUT', '/api/staff/merchants/3', { gcash_number: '0917-000-1111', gcash_name: 'Pangi Shop' })).ok, true);
+  assert.equal((await cust('GET', '/api/catalog')).merchants.find((m) => m.id === 3).gcash_number, '0917-000-1111');
+}
 console.log('ALL TESTS PASSED');

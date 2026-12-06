@@ -464,11 +464,37 @@ function openCart() {
 // ---------------------------------------------------------------- checkout
 const PAY = [
   ['gcash', 'GCash', 'send the reference number'],
-  ['maya', 'Maya', 'send the reference number'],
+  ['qrph', 'QR Ph · Maya, banks, e-wallets', 'send the reference number'],
   ['bank', 'Bank transfer', 'send the reference number'],
   ['cod', 'Cash on delivery', ''],
   ['pay_at_branch', 'Pay at the branch', ''],
 ];
+
+const ONLINE_PAY = ['gcash', 'qrph', 'maya', 'bank'];
+const digits = (n) => String(n || '').replace(/\D/g, '');
+// Where to send the money for one shop: GCash number with a copy button, the shop's QR Ph code, or other details
+function payDetails(m, method, total) {
+  const amount = total ? ` <b>${peso(total)}</b>` : '';
+  if (method === 'gcash' && m.gcash_number) {
+    return `<div class="pay-card"><div class="pay-line"><span class="small muted">Send${amount} to GCash</span>
+        <b class="pay-num">${esc(m.gcash_number)}</b>${m.gcash_name ? `<span class="small">${esc(m.gcash_name)}</span>` : ''}</div>
+      <button type="button" class="btn small" data-copy="${esc(digits(m.gcash_number))}">${icon('copy', 16)} Copy number</button></div>`;
+  }
+  if ((method === 'qrph' || method === 'maya') && m.qr_url) {
+    return `<div class="pay-card qr"><a href="${esc(m.qr_url)}" target="_blank" rel="noopener" class="qr-img" aria-label="Open QR code full size"><img src="${esc(m.qr_url)}" alt="QR Ph code for ${esc(m.name)}" loading="lazy"></a>
+      <div class="pay-line"><span class="small">Scan to pay${amount} with GCash, Maya or any bank app. No fees.</span>
+        <a class="btn small ghost" href="${esc(m.qr_url)}" download="Jainins-QR.webp">${icon('download', 16)} Save QR</a></div></div>`;
+  }
+  return m.payment_info ? `<div class="small">${icon('wallet', 16)} Pay to: ${esc(m.payment_info)}</div>` : '';
+}
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); }
+  catch { const ta = Object.assign(document.createElement('textarea'), { value: t }); document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+}
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-copy]'); if (!b) return;
+  e.preventDefault(); await copyText(b.dataset.copy); toast(`Copied ${b.dataset.copy}`);
+});
 
 function renderCheckout(view) {
   const groups = cartGroups();
@@ -501,14 +527,14 @@ function renderCheckout(view) {
         <div id="ref-f"><label for="ref">Payment reference number <span class="muted small">(you can add it later in Orders)</span></label><input id="ref" name="payment_ref" maxlength="80" inputmode="numeric"></div>
         <div><label for="notes">Notes for the shop <span class="muted small">(optional)</span></label><textarea id="notes" name="notes" rows="2" maxlength="500"></textarea></div>
         <button class="btn lg block" type="submit">Place order · <span id="co-btn-total"></span></button>
-        <p class="muted small">GCash, Maya and bank payments are checked by each shop before your order is prepared.</p>
+        <p class="muted small">GCash, QR Ph and bank payments are checked by each shop before your order is prepared.</p>
       </form>
       <div class="stack">
         ${groups.map((g) => `<div class="card stack" data-theme="${themeOf(g.m)}">
           <h3 class="row" style="gap:var(--space-2)">${mark(g.m)}${esc(g.m.name)}</h3>
           <div>${g.lines.map((l) => `<div class="row between small"><span>${l.qty} × ${esc(l.p.name)}${l.label ? ` <span class="muted">(${esc(l.label)})</span>` : ''}</span><span>${peso(l.unit * l.qty)}</span></div>`).join('')}</div>
           <div class="row between small muted fee"><span>Delivery fee</span><span data-fee="${g.m.id}">${g.m.delivery_zones?.length ? 'choose area' : peso(g.m.delivery_fee)}</span></div>
-          ${g.m.payment_info ? `<div class="panel small pay-to">${icon('wallet', 16)} Pay to: ${esc(g.m.payment_info)}</div>` : ''}
+          <div class="pay-to" data-pay-for="${g.m.id}"></div>
         </div>`).join('')}
         <div class="card row between"><b>Total</b><b class="price" style="font-size:20px" id="co-total"></b></div>
       </div>
@@ -524,12 +550,18 @@ function renderCheckout(view) {
     const cod = $('input[value=cod]', form);
     cod.disabled = pickup;
     if (pickup && cod.checked) $('input[value=pay_at_branch]', form).checked = true;
-    const online = ['gcash', 'maya', 'bank'].includes(val('payment_method'));
+    const method = val('payment_method');
+    const online = ONLINE_PAY.includes(method);
     const area = $('#area')?.value || '';
     const af = $('#area-f'); if (af) { af.classList.toggle('hidden', pickup); $('#area').required = !pickup; }
     for (const g of groups) { const el = $(`[data-fee="${g.m.id}"]`); if (el && g.m.delivery_zones?.length) el.textContent = area ? (feeFor(g, area) === null ? 'not delivered here' : peso(feeFor(g, area))) : 'choose area'; }
     $('#ref-f').classList.toggle('hidden', !online);
-    $$('.pay-to').forEach((e) => e.classList.toggle('hidden', !online));
+    for (const g of groups) {
+      const el = $(`[data-pay-for="${g.m.id}"]`);
+      const html = online ? payDetails(g.m, method, g.subtotal + (pickup ? 0 : feeFor(g, area) || 0)) : '';
+      if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+      el.classList.toggle('hidden', !html);
+    }
     const total = groups.reduce((s, g) => s + g.subtotal + (pickup ? 0 : feeFor(g, area) || 0), 0);
     $('#co-total').textContent = peso(total);
     $('#co-btn-total').textContent = peso(total);
@@ -570,6 +602,7 @@ async function renderOrders(view) {
     <div class="stack">${orders.map((o) => {
       const m = merchant(o.merchant_id);
       const needsRef = ['unpaid', 'rejected'].includes(o.payment_status) && ['gcash', 'bank'].includes(o.payment_method) && o.status !== 'cancelled';
+      const payKey = o.payment_channel === 'QR Ph' ? 'qrph' : o.payment_channel === 'Maya' ? 'maya' : o.payment_method;
       return `<article class="card order-card" data-theme="${themeOf(m)}">
         <div class="order-head">
           <div class="row" style="gap:var(--space-3);flex-wrap:nowrap">
@@ -584,9 +617,9 @@ async function renderOrders(view) {
         <div class="small">${o.items.map((i) => `${i.qty} × ${esc(i.name)}`).join(' · ')}</div>
         ${needsRef ? `<form class="pay-box" data-pay="${esc(o.code)}">
             <b class="small">${o.payment_status === 'rejected' ? 'Your payment was not confirmed. Send a new reference number.' : `Pay ${peso(o.total)} with ${esc(o.payment_channel || label(o.payment_method))}, then send the reference number.`}</b>
-            ${o.payment_info ? `<span class="small">Pay to: ${esc(o.payment_info)}</span>` : ''}
+            ${payDetails({ ...o, name: o.merchant_name }, payKey, o.total)}
             <div class="send"><input name="payment_ref" placeholder="Reference number" required inputmode="numeric">
-              <input type="hidden" name="payment_method" value="${o.payment_channel === 'Maya' ? 'maya' : esc(o.payment_method)}">
+              <input type="hidden" name="payment_method" value="${esc(payKey)}">
               <button class="btn small" type="submit">Send</button></div></form>` : ''}
         <div class="row between">
           <div class="row" style="gap:var(--space-2)">
