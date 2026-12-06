@@ -444,13 +444,36 @@ async function insertOrder(env, g, o) {
     env.DB.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?,?,?,?,?)')
       .bind(res.id, l.product_id, l.name, l.price, l.qty)));
   await logEvent(env, res.id, o.staff_id ? (o.actor || 'Admin') : o.customer_name, o.staff_id ? 'Order placed for the customer' : `Order placed${o.payment_ref ? ` · payment ref ${o.payment_ref}` : ''}`);
-  return { id: res.id, code, merchant: g.merchant.name, total: money(g.subtotal + fee), payment_info: g.merchant.payment_info, gcash_number: g.merchant.gcash_number, gcash_name: g.merchant.gcash_name, qr_url: g.merchant.qr_url };
+  return { id: res.id, code, merchant: g.merchant.name, total: money(g.subtotal + fee), payment_info: g.merchant.payment_info };
 }
 
-function readOrderOptions(b) {
+// ---------------------------------------------------------------- central payments (one account for all shops)
+const PAY_TYPES = ['gcash', 'qrph', 'bank', 'cod', 'pay_at_branch'];
+const PAYMENT_DEFAULTS = {
+  enabled: { gcash: true, qrph: true, bank: false, cod: true, pay_at_branch: true },
+  gcash_number: '', gcash_name: '', qr_url: '', qr_name: '', bank_info: '',
+};
+async function getPayments(env) {
+  const row = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'payments'`).first().catch(() => null);
+  const v = row ? parseJson(row.value, {}) : {};
+  return { ...PAYMENT_DEFAULTS, ...v, enabled: { ...PAYMENT_DEFAULTS.enabled, ...(v.enabled || {}) } };
+}
+// a method customers can pick: switched on, and its details are filled in
+function payReady(pay, method) {
+  if (method === 'maya') method = 'qrph';
+  if (!pay.enabled[method]) return false;
+  if (method === 'gcash') return !!pay.gcash_number;
+  if (method === 'qrph') return !!pay.qr_url;
+  if (method === 'bank') return !!pay.bank_info;
+  return true;
+}
+
+function readOrderOptions(b, pay = null) {
   const fulfillment = b.fulfillment === 'pickup' ? 'pickup' : 'delivery';
   const payment_method = PAYMENT_METHODS.includes(b.payment_method) ? b.payment_method : null;
   if (!payment_method) fail(400, 'Choose a payment method');
+  // customers can only use payment types the admin has switched on (admin's own orders may record any)
+  if (pay && !payReady(pay, payment_method)) fail(400, 'That payment option is not available right now. Please choose another.');
   if (fulfillment === 'pickup' && payment_method === 'cod') fail(400, 'Cash on delivery is only for delivery orders');
   const address = str(b.address, 300);
   if (fulfillment === 'delivery' && !address) fail(400, 'Delivery address is required');
@@ -517,7 +540,8 @@ async function route(request, env, url) {
 
   // ---------- public
   if (p === '/api/catalog' && m === 'GET') {
-    return json(await loadCatalog(env));
+    const pay = await getPayments(env);
+    return json({ ...(await loadCatalog(env)), payments: { ...pay, enabled: Object.fromEntries(PAY_TYPES.map((k) => [k, payReady(pay, k)])) } });
   }
 
   // First-run: create the first admin. Needs SETUP_KEY secret and an empty staff table.
@@ -588,7 +612,7 @@ async function route(request, env, url) {
   if (p === '/api/checkout' && m === 'POST') {
     const u = await requireCustomer(request, env);
     const b = await body(request);
-    const opts = readOrderOptions(b);
+    const opts = readOrderOptions(b, await getPayments(env));
     const groups = await priceItems(env, b.items, opts.at);
     const checkout = await env.DB.prepare('INSERT INTO checkouts (customer_id) VALUES (?) RETURNING id').bind(u.id).first();
     const orders = [];
@@ -604,7 +628,7 @@ async function route(request, env, url) {
   if (p === '/api/my/orders' && m === 'GET') {
     const u = await requireCustomer(request, env);
     const rows = (await env.DB.prepare(
-      `SELECT o.*, m.name AS merchant_name, m.payment_info, m.gcash_number, m.gcash_name, m.qr_url FROM orders o JOIN merchants m ON m.id = o.merchant_id
+      `SELECT o.*, m.name AS merchant_name, m.payment_info FROM orders o JOIN merchants m ON m.id = o.merchant_id
         WHERE o.customer_id = ? ORDER BY o.id DESC LIMIT 100`).bind(u.id).all()).results;
     const items = rows.length ? (await env.DB.prepare(
       `SELECT * FROM order_items WHERE order_id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map((r) => r.id)).all()).results : [];
@@ -622,9 +646,14 @@ async function route(request, env, url) {
     if (!o) fail(404, 'Order not found');
     if (o.status === 'cancelled') fail(400, 'This order was cancelled, so no payment is needed');
     if (!['unpaid', 'rejected', 'pending_verification'].includes(o.payment_status)) fail(400, 'Payment already verified');
-    await env.DB.prepare(`UPDATE orders SET payment_method = ?, payment_channel = ?, payment_ref = ?, payment_status = 'pending_verification',
-      updated_at = datetime('now') WHERE id = ?`).bind(method, channel, ref, o.id).run();
-    await logEvent(env, o.id, u.name, `Sent ${channel || method} reference ${ref}`);
+    // payments are central: one transfer covers every unpaid order from the same checkout
+    const group = o.checkout_id ? (await env.DB.prepare(`SELECT * FROM orders WHERE checkout_id = ? AND customer_id = ? AND status <> 'cancelled'
+        AND payment_status IN ('unpaid','rejected','pending_verification') AND payment_method IN ('gcash','bank')`).bind(o.checkout_id, u.id).all()).results : [o];
+    for (const g of group.length ? group : [o]) {
+      await env.DB.prepare(`UPDATE orders SET payment_method = ?, payment_channel = ?, payment_ref = ?, payment_status = 'pending_verification',
+        updated_at = datetime('now') WHERE id = ?`).bind(method, channel, ref, g.id).run();
+      await logEvent(env, g.id, u.name, `Sent ${channel || method} reference ${ref}${group.length > 1 ? ` (covers ${group.length} orders)` : ''}`);
+    }
     return json({ ok: true });
   }
 
@@ -839,9 +868,14 @@ async function route(request, env, url) {
         }
         if (['refund_due', 'refunded'].includes(b.payment_status) && o.status !== 'cancelled') fail(400, 'Refunds are for cancelled orders');
       }
-      await env.DB.prepare(`UPDATE orders SET payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
-        .bind(b.payment_status, o.id).run();
-      await logEvent(env, o.id, actor, `Payment ${PAY_WORDS[b.payment_status]}`);
+      // one central transfer can cover several orders from the same checkout: verifying or rejecting it updates them all
+      const siblings = ['verified', 'rejected'].includes(b.payment_status) && o.checkout_id && o.payment_ref && o.payment_status === 'pending_verification'
+        ? (await env.DB.prepare(`SELECT id FROM orders WHERE checkout_id = ? AND payment_ref = ? AND payment_status = 'pending_verification' AND status <> 'cancelled' AND id <> ?`)
+          .bind(o.checkout_id, o.payment_ref, o.id).all()).results : [];
+      for (const id of [o.id, ...siblings.map((x) => x.id)]) {
+        await env.DB.prepare(`UPDATE orders SET payment_status = ?, updated_at = datetime('now') WHERE id = ?`).bind(b.payment_status, id).run();
+        await logEvent(env, id, actor, `Payment ${PAY_WORDS[b.payment_status]}${siblings.length ? ` (ref ${o.payment_ref}, ${siblings.length + 1} orders)` : ''}`);
+      }
     } else {
       if (s.role !== 'admin') fail(403, 'Only admin can move orders between branches');
       if (!['pending', 'confirmed'].includes(o.status)) fail(400, 'Only orders that are waiting or confirmed can be moved to another branch');
@@ -989,6 +1023,33 @@ async function route(request, env, url) {
         b.delivery_zones === undefined ? cur.delivery_zones : JSON.stringify(cleanZones(b.delivery_zones)),
         keep('gcash_number', 30), keep('gcash_name', 80), url('qr_url'), mid).run();
     return json({ ok: true });
+  }
+
+  // ---------- central payment settings (admin)
+  if (p === '/api/staff/payments' && m === 'GET') {
+    await requireStaff(request, env, ['admin']);
+    return json({ payments: await getPayments(env) });
+  }
+  if (p === '/api/staff/payments' && m === 'PUT') {
+    await requireStaff(request, env, ['admin']);
+    const b = await body(request);
+    const cur = await getPayments(env);
+    const qr = b.qr_url === undefined ? cur.qr_url : str(b.qr_url, 500);
+    if (qr && !/^(https:\/\/|\/(?!\/))/i.test(qr)) fail(400, 'QR image link must start with https:// (or / for images hosted on this site)');
+    const next = {
+      enabled: Object.fromEntries(PAY_TYPES.map((k) => [k, b.enabled && k in b.enabled ? !!b.enabled[k] : cur.enabled[k]])),
+      gcash_number: b.gcash_number === undefined ? cur.gcash_number : str(b.gcash_number, 30),
+      gcash_name: b.gcash_name === undefined ? cur.gcash_name : str(b.gcash_name, 80),
+      qr_url: qr,
+      qr_name: b.qr_name === undefined ? cur.qr_name : str(b.qr_name, 80),
+      bank_info: b.bank_info === undefined ? cur.bank_info : str(b.bank_info, 500),
+    };
+    if (!PAY_TYPES.some((k) => payReady(next, k))) fail(400, 'Keep at least one payment option on');
+    for (const k of PAY_TYPES) {
+      if (next.enabled[k] && !payReady(next, k)) fail(400, `${{ gcash: 'GCash needs a number', qrph: 'QR Ph needs a QR image', bank: 'Bank transfer needs account details' }[k]} before it can be switched on`);
+    }
+    await env.DB.prepare(`INSERT INTO settings (key, value) VALUES ('payments', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(next)).run();
+    return json({ ok: true, payments: next });
   }
 
   // ---------- staff: accounts (admin only)

@@ -14,6 +14,7 @@ DROP TABLE IF EXISTS customers;
 DROP TABLE IF EXISTS product_hidden;
 DROP TABLE IF EXISTS product_outlets;
 DROP TABLE IF EXISTS products;
+DROP TABLE IF EXISTS settings;
 DROP TABLE IF EXISTS merchants;
 
 -- One row per store/branch (merchant)
@@ -205,3 +206,6 @@ CREATE TABLE reservations (
                 CHECK (status IN ('pending','confirmed','downpayment_paid','completed','cancelled')),
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- site-wide settings (JSON values), e.g. 'payments'
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);

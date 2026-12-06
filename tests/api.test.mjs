@@ -366,17 +366,43 @@ assert.equal((await worker.fetch(new Request('https://x.test/media/../secret'), 
 {
   const cat = await cust('GET', '/api/catalog');
   const m1 = cat.merchants.find((m) => m.id === 1);
-  assert.equal(m1.gcash_number, '0906-562-6018'); assert.equal(m1.qr_url, '/pay/qrph-jainins.webp');
   const latte = cat.products.find((p) => p.name === 'Cafe Latte');
   r = await cust('POST', '/api/checkout', { items: [{ product_id: latte.id, merchant_id: 1, qty: 1, opts: { 0: 0 } }], fulfillment: 'pickup', payment_method: 'qrph' });
-  assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.orders[0].qr_url, '/pay/qrph-jainins.webp');
+  assert.equal(r.ok, true, JSON.stringify(r));
   const mine = (await cust('GET', '/api/my/orders')).orders.find((o) => o.code === r.orders[0].code);
-  assert.equal(mine.payment_channel, 'QR Ph'); assert.equal(mine.payment_status, 'unpaid'); assert.equal(mine.gcash_name, 'Josephine Chan');
+  assert.equal(mine.payment_channel, 'QR Ph'); assert.equal(mine.payment_status, 'unpaid');
   assert.equal((await cust('POST', `/api/my/orders/${mine.code}/payment`, { payment_method: 'qrph', payment_ref: 'QR-7788' })).ok, true);
   const after = (await cust('GET', '/api/my/orders')).orders.find((o) => o.code === mine.code);
   assert.equal(after.payment_channel, 'QR Ph'); assert.equal(after.payment_status, 'pending_verification');
   assert.equal((await admin('PUT', '/api/staff/merchants/3', { gcash_number: '0917-000-1111', gcash_name: 'Pangi Shop', qr_url: 'javascript:alert(1)' })).status, 400, 'unsafe QR link refused');
   assert.equal((await admin('PUT', '/api/staff/merchants/3', { gcash_number: '0917-000-1111', gcash_name: 'Pangi Shop' })).ok, true);
   assert.equal((await cust('GET', '/api/catalog')).merchants.find((m) => m.id === 3).gcash_number, '0917-000-1111');
+}
+
+// ---- central payments: admin switches payment types; one transfer covers a multi-shop checkout
+{
+  let cat = await cust('GET', '/api/catalog');
+  assert.equal(cat.payments.gcash_number, '0906-562-6018'); assert.equal(cat.payments.qr_url, '/pay/qrph-jainins.png');
+  assert.equal(cat.payments.enabled.gcash, true); assert.equal(cat.payments.enabled.bank, false);
+  const latte = cat.products.find((p) => p.name === 'Cafe Latte'), roses = cat.products.find((p) => p.name.startsWith('Dozen Red'));
+  assert.equal((await cafe2('PUT', '/api/staff/payments', { enabled: { gcash: false } })).status, 403, 'shop staff cannot change payments');
+  assert.equal((await admin('PUT', '/api/staff/payments', { enabled: { bank: true } })).status, 400, 'bank needs details first');
+  assert.equal((await admin('PUT', '/api/staff/payments', { enabled: { gcash: false } })).ok, true);
+  cat = await cust('GET', '/api/catalog'); assert.equal(cat.payments.enabled.gcash, false);
+  const items = [{ product_id: latte.id, merchant_id: 1, qty: 1, opts: { 0: 0 } }, { product_id: roses.id, merchant_id: 6, qty: 1 }];
+  assert.equal((await cust('POST', '/api/checkout', { items, fulfillment: 'delivery', address: 'x', payment_method: 'gcash' })).status, 400, 'disabled method refused');
+  // admin phone orders may still record GCash
+  assert.equal((await admin('POST', '/api/staff/orders', { merchant_id: 1, customer_name: 'Walk-in', customer_contact: '0918', items: [{ product_id: latte.id, qty: 1, opts: { 0: 0 } }], fulfillment: 'pickup', payment_method: 'gcash', payment_ref: 'G1' })).ok, true);
+  assert.equal((await admin('PUT', '/api/staff/payments', { enabled: { gcash: true } })).ok, true);
+  assert.equal((await admin('PUT', '/api/staff/payments', { enabled: { gcash: false, qrph: false, cod: false, pay_at_branch: false } })).status, 400, 'at least one on');
+  r = await cust('POST', '/api/checkout', { items, fulfillment: 'delivery', address: 'x', payment_method: 'qrph' });
+  assert.equal(r.orders.length, 2);
+  const [a, b] = r.orders;
+  assert.equal((await cust('POST', `/api/my/orders/${a.code}/payment`, { payment_method: 'qrph', payment_ref: 'QR-ONE' })).ok, true);
+  let mine = (await cust('GET', '/api/my/orders')).orders.filter((o) => [a.code, b.code].includes(o.code));
+  assert.ok(mine.every((o) => o.payment_ref === 'QR-ONE' && o.payment_status === 'pending_verification'), 'one ref covers both orders');
+  r = await admin('POST', `/api/staff/orders/${a.id}/payment`, { payment_status: 'verified' });
+  mine = (await cust('GET', '/api/my/orders')).orders.filter((o) => [a.code, b.code].includes(o.code));
+  assert.ok(mine.every((o) => o.payment_status === 'verified'), 'verifying the transfer verifies all its orders');
 }
 console.log('ALL TESTS PASSED');

@@ -352,3 +352,6 @@ INSERT OR IGNORE INTO product_outlets (product_id, merchant_id)
 -- 0010 payment details
 UPDATE merchants SET gcash_number = '0906-562-6018', gcash_name = 'Josephine Chan', qr_url = '/pay/qrph-jainins.webp';
 UPDATE merchants SET payment_info = NULL WHERE payment_info LIKE '%(set in dashboard)%';
+
+-- 0011 central payments
+INSERT INTO settings (key, value) VALUES ('payments', '{"enabled": {"gcash": true, "qrph": true, "bank": false, "cod": true, "pay_at_branch": true}, "gcash_number": "0906-562-6018", "gcash_name": "Josephine Chan", "qr_url": "/pay/qrph-jainins.png", "qr_name": "JAININS CAKES SIQUIJOR Q1", "bank_info": ""}');

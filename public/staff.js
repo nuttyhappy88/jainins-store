@@ -6,15 +6,21 @@ const myShops = () => isAdmin() ? S.merchants : S.merchants.filter((m) => (S.me?
 const multiShop = () => !isAdmin() && (S.me?.merchant_ids || []).length > 1;
 const merchantName = (id) => S.merchants.find((m) => m.id === id)?.name || '—';
 // Shrinks a photo in the browser (max 1200px, WebP) and uploads it; returns the photo's link
-async function uploadPhoto(file) {
+// QR codes (kind 'qr') are kept sharp: lossless PNG, larger size, and checked that a QR can be read in them
+async function uploadPhoto(file, kind = 'photo') {
   if (!file) return null;
   const bmp = await createImageBitmap(file).catch(() => { throw new Error('That file is not a photo'); });
-  const scale = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
+  if (kind === 'qr' && 'BarcodeDetector' in window) {
+    const found = await new window.BarcodeDetector({ formats: ['qr_code'] }).detect(bmp).catch(() => null);
+    if (found && !found.length) toast('No QR code could be read in that photo. Try a sharper, straight-on photo.', true);
+  }
+  const scale = Math.min(1, (kind === 'qr' ? 1600 : 1200) / Math.max(bmp.width, bmp.height));
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
   c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-  const blob = await new Promise((res) => c.toBlob(res, 'image/webp', 0.82));
-  const fd = new FormData(); fd.append('file', blob, 'photo.webp');
+  const qr = kind === 'qr';
+  const blob = await new Promise((res) => c.toBlob(res, qr ? 'image/png' : 'image/webp', qr ? undefined : 0.82));
+  const fd = new FormData(); fd.append('file', blob, qr ? 'qr.png' : 'photo.webp');
   const r = await fetch('/api/staff/upload', { method: 'POST', body: fd, credentials: 'same-origin' });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || 'Upload failed');
@@ -30,7 +36,7 @@ function bindUploads(root) {
     const field = $(`input[name="${inp.dataset.up}"]`, root);
     try {
       toast('Uploading photo…');
-      const url = await uploadPhoto(inp.files[0]);
+      const url = await uploadPhoto(inp.files[0], inp.dataset.up === 'qr_url' ? 'qr' : 'photo');
       field.value = url;
       const prev = $(`[data-prev="${inp.dataset.up}"]`, root); if (prev) { prev.src = url; prev.style.display = ''; }
       toast('Photo uploaded. Save to keep it.');
@@ -737,7 +743,23 @@ async function renderReports(view) {
 async function renderSettings(view) {
   S.merchants = (await api('/api/catalog')).merchants;
   const editable = myShops();
+  const pay = isAdmin() ? (await api('/api/staff/payments')).payments : null;
+  const PT = [['gcash', 'GCash', 'Number + copy button'], ['qrph', 'QR Ph', 'Maya, any bank or e-wallet scans the QR'], ['bank', 'Bank transfer', 'Needs account details below'],
+    ['cod', 'Cash on delivery', 'Delivery orders only'], ['pay_at_branch', 'Pay at the branch', 'Pick-up orders']];
   view.innerHTML = `<h1>Settings</h1>
+    ${pay ? `<form class="card" id="payset" style="margin:.5rem 0 1rem;max-width:980px"><div class="row between"><h3>Payments · all shops</h3><span class="muted small">One account receives payments for every Jainin's shop.</span></div>
+      <div class="grid wide" style="margin-top:.5rem;align-items:start">
+        <div><label>Payment options customers can choose</label>
+          ${PT.map(([k, t, hint]) => `<div class="pay-toggle"><label style="font-weight:600;display:flex;gap:.5rem;align-items:center"><input type="checkbox" name="en_${k}" ${pay.enabled[k] ? 'checked' : ''}> ${t}</label><span class="muted small">${hint}</span></div>`).join('')}</div>
+        <div class="stack">
+          <div class="two"><div><label>GCash number</label><input name="gcash_number" inputmode="tel" maxlength="30" value="${esc(pay.gcash_number)}" placeholder="09xx-xxx-xxxx"></div>
+            <div><label>GCash account name</label><input name="gcash_name" maxlength="80" value="${esc(pay.gcash_name)}"></div></div>
+          <div class="row" style="align-items:flex-start;flex-wrap:nowrap">
+            <div style="flex:1">${photoField('qr_url', 'QR Ph code', pay.qr_url)}
+              <label style="margin-top:.4rem">Name on the QR</label><input name="qr_name" maxlength="80" value="${esc(pay.qr_name)}"></div></div>
+          <div><label>Bank account details</label><textarea name="bank_info" rows="2" placeholder="BPI 1234-5678-90 · Jainin's Cafe">${esc(pay.bank_info)}</textarea></div>
+        </div></div>
+      <button class="btn" type="submit">Save payment settings</button></form>` : ''}
     <div class="grid wide">
       ${editable.map((m) => `<form class="card" data-m="${m.id}"><h3>${esc(m.name)}</h3>
         <label style="font-weight:400"><input type="checkbox" name="is_open" ${m.is_open ? 'checked' : ''} style="width:auto"> Accepting online orders</label>
@@ -757,11 +779,6 @@ async function renderSettings(view) {
         <div class="field"><label>Delivery fee (₱) <span class="muted small">(used when no delivery areas are listed)</span></label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
         <div class="field"><label>Delivery areas <span class="muted small">(one per line: <code>Area = fee</code>; leave empty to deliver anywhere at the fee above)</span></label>
           <textarea name="zones" rows="3" placeholder="Poblacion = 40&#10;Larena = 120">${esc((m.delivery_zones || []).map((z) => `${z.area} = ${z.fee}`).join('\n'))}</textarea></div>
-        <h3 style="margin-top:.5rem">Payments</h3>
-        <div class="two"><div class="field"><label>GCash number</label><input name="gcash_number" inputmode="tel" maxlength="30" value="${esc(m.gcash_number || '')}" placeholder="09xx-xxx-xxxx"></div>
-          <div class="field"><label>GCash account name</label><input name="gcash_name" maxlength="80" value="${esc(m.gcash_name || '')}"></div></div>
-        <div style="margin-bottom:.5rem">${photoField('qr_url', 'QR Ph code (customers scan it to pay)', m.qr_url)}</div>
-        <div class="field"><label>Bank or other payment details</label><textarea name="payment_info" rows="2" placeholder="BPI 1234-5678-90 · Jainin's Cafe">${esc(m.payment_info || '')}</textarea></div>
         <button class="btn" type="submit">Save</button></form>`).join('')}
       ${S.me.role === 'assistant' ? '' : ''}
       <form class="card" id="pw"><h3>Change my password</h3>
@@ -781,11 +798,20 @@ async function renderSettings(view) {
       });
       await api(`/api/staff/merchants/${f.dataset.m}`, { method: 'PUT', body: {
         is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee), tagline: d.tagline, hours: d.hours, address: d.address,
-        cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, payment_info: d.payment_info, hours_week, delivery_zones,
-        gcash_number: d.gcash_number, gcash_name: d.gcash_name, qr_url: d.qr_url } });
+        cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, hours_week, delivery_zones } });
       toast('Saved');
     });
   });
+  const ps = $('#payset');
+  if (ps) {
+    bindUploads(ps);
+    onSubmit(ps, async (d) => {
+      await api('/api/staff/payments', { method: 'PUT', body: {
+        enabled: Object.fromEntries(PT.map(([k]) => [k, !!d[`en_${k}`]])),
+        gcash_number: d.gcash_number, gcash_name: d.gcash_name, qr_url: d.qr_url, qr_name: d.qr_name, bank_info: d.bank_info } });
+      toast('Payment settings saved'); renderSettings(view);
+    });
+  }
   onSubmit($('#pw'), async (d, f) => { await api('/api/staff/password', { body: d }); toast('Password changed'); f.reset(); });
 }
 
