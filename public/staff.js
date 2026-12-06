@@ -220,7 +220,7 @@ async function renderOrder(view, id) {
         ${o.payment_status !== 'unpaid' ? `<button class="btn ghost small" data-pay="unpaid">Mark unpaid</button>` : ''}</div>`;
   view.innerHTML = `
     <a href="#/" class="small">← Orders</a>
-    <div class="grid wide" style="margin-top:.5rem">
+    <div class="order-grid" style="margin-top:.5rem">
       <div class="card stack">
         <div class="row between"><h1>${esc(o.code)}</h1><div class="row">${statusPill(o)} ${pill(o.payment_status)}</div></div>
         <div class="muted small">${esc(o.merchant_name)} · placed ${when(o.created_at)}${o.placed_by_staff ? ' by admin' : ''}${o.dispatched_at ? ` · dispatched ${when(o.dispatched_at)}` : ''}</div>
@@ -291,41 +291,126 @@ const PAID = (o) => ['verified', 'pending_verification'].includes(o.payment_stat
 // ---------------------------------------------------------------- admin: new order to a branch
 async function renderNewOrder(view) {
   const { products } = await api('/api/staff/products');
+  const st = S.newOrder = S.newOrder || { mid: S.merchants[0]?.id, cart: [], q: '', cat: '' };
+  const optPrice = (p, opts) => {
+    let price = p.price; const parts = [];
+    (p.options || []).forEach((g, gi) => {
+      if (g.type === 'one') { const c = g.choices[opts?.[gi] ?? 0] || g.choices[0]; if (c) { price += c.add; parts.push(c.label); } }
+      else for (const i of opts?.[gi] || []) { const c = g.choices[i]; if (c) { price += c.add; parts.push(`+ ${c.label}`); } }
+    });
+    return { price, label: parts.join(', ') };
+  };
+  const fromP = (p) => { let min = p.price, vary = false; for (const g of p.options || []) if (g.type === 'one' && g.choices.length) { const a = g.choices.map((c) => c.add); min += Math.min(...a); if (new Set(a).size > 1) vary = true; } return (vary ? 'from ' : '') + peso(min); };
+  const hasOpts = (p) => (p.options || []).some((g) => g.choices.length > 1 || g.type === 'many');
+  const soldHere = (p) => p.merchant_ids.includes(st.mid) && p.available && !p.paused_ids.includes(st.mid);
+  const byId = (id) => products.find((x) => x.id === id);
+
   view.innerHTML = `
-    <h1>New order for a branch</h1>
-    <p class="muted">For phone, Facebook or walk-in orders. The order goes straight into the chosen branch's queue.</p>
-    <form class="card stack" id="no" style="max-width:720px">
-      <div class="field"><label>Send to branch</label><select name="merchant_id" id="nb">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>
-      <div class="two"><div class="field"><label>Customer name</label><input name="customer_name" required></div>
-        <div class="field"><label>Contact</label><input name="customer_contact" required></div></div>
-      <div id="items"></div>
-      <div class="two">
-        <div class="field"><label>Fulfillment</label><select name="fulfillment"><option value="pickup">Pick up</option><option value="delivery">Delivery</option></select></div>
-        <div class="field"><label>Payment</label><select name="payment_method"><option value="pay_at_branch">Pay at branch</option><option value="cod">Cash on delivery</option><option value="gcash">GCash</option><option value="bank">Bank</option></select></div></div>
-      <div class="field"><label>Address (for delivery)</label><input name="address"></div>
-      <div class="two"><div class="field"><label>When</label><input type="datetime-local" name="schedule_at"></div>
-        <div class="field"><label>Payment ref (if already paid & checked)</label><input name="payment_ref"></div></div>
-      <div class="field"><label>Notes</label><textarea name="notes" rows="2"></textarea></div>
-      <div class="row between"><b>Total: <span id="nt">₱0</span></b><button class="btn" type="submit">Send order to branch</button></div>
-    </form>`;
-  const qty = {};
-  const drawItems = () => {
-    const mid = Number($('#nb').value);
-    const list = products.filter((p) => p.merchant_ids.includes(mid) && p.available);
-    $('#items').innerHTML = `<label>Items</label>` + (list.map((p) => `<div class="line"><span>${esc(p.name)} <span class="muted small">${peso(p.price)}</span></span><span></span>
-      <input type="number" min="0" value="${qty[p.id] || 0}" data-q="${p.id}" style="width:5rem"></div>`).join('') || '<p class="muted">No items for this branch.</p>');
-    $$('[data-q]').forEach((i) => i.oninput = () => { qty[i.dataset.q] = Number(i.value) || 0; total(); });
-    total();
+    <div class="row between" style="margin-bottom:.5rem"><h1>New order</h1><span class="muted small">Phone, Facebook or walk-in orders go straight to the branch's queue.</span></div>
+    <div class="no-grid">
+      <section class="card no-picker">
+        <div class="row" style="gap:.5rem;flex-wrap:nowrap">
+          <select id="nb" aria-label="Branch" style="width:auto;flex:0 0 auto">${S.merchants.map((m) => `<option value="${m.id}" ${m.id === st.mid ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+          <input id="nq" type="search" placeholder="Search items… (Enter adds the first match)" value="${esc(st.q)}" autocomplete="off" style="flex:1">
+        </div>
+        <div class="chips no-cats" id="ncats"></div>
+        <div class="no-list" id="nlist"></div>
+      </section>
+      <form class="card no-cart stack" id="no">
+        <h3>Order</h3>
+        <div id="ncart"></div>
+        <div class="row between"><b>Total</b><b class="price" id="nt">₱0</b></div>
+        <div class="two"><div><label>Customer name</label><input name="customer_name" required></div>
+          <div><label>Contact</label><input name="customer_contact" required inputmode="tel"></div></div>
+        <div class="two">
+          <div><label>Fulfillment</label><select name="fulfillment" id="nf"><option value="pickup">Pick up</option><option value="delivery">Delivery</option></select></div>
+          <div><label>Payment</label><select name="payment_method"><option value="pay_at_branch">Pay at branch</option><option value="cod">Cash on delivery</option><option value="gcash">GCash</option><option value="maya">Maya</option><option value="bank">Bank</option></select></div></div>
+        <div id="naddr" class="hidden"><label>Address</label><input name="address"></div>
+        <div class="two"><div><label>When <span class="muted small">(blank = now)</span></label><input type="datetime-local" name="schedule_at"></div>
+          <div><label>Payment ref <span class="muted small">(if paid)</span></label><input name="payment_ref"></div></div>
+        <div><label>Notes</label><input name="notes"></div>
+        <button class="btn block" type="submit">Send order to branch</button>
+      </form>
+    </div>`;
+
+  const drawCats = () => {
+    const cats = [...new Set(products.filter(soldHere).map((p) => p.category || 'Other'))];
+    if (st.cat && !cats.includes(st.cat)) st.cat = '';
+    $('#ncats').innerHTML = [['', 'All'], ...cats.map((c) => [c, c])].map(([k, t]) => `<button type="button" class="chip ${st.cat === k ? 'on' : ''}" data-cat="${esc(k)}">${esc(t)}</button>`).join('');
+    $$('[data-cat]', view).forEach((b) => b.onclick = () => { st.cat = b.dataset.cat; drawCats(); drawList(); });
   };
-  const total = () => {
-    const mid = Number($('#nb').value);
-    $('#nt').textContent = peso(products.filter((p) => p.merchant_ids.includes(mid)).reduce((s, p) => s + (qty[p.id] || 0) * p.price, 0));
+  const matches = () => {
+    const q = st.q.trim().toLowerCase();
+    return products.filter((p) => soldHere(p) && (!st.cat || (p.category || 'Other') === st.cat)
+      && (!q || `${p.name} ${p.category || ''} ${p.subcategory || ''}`.toLowerCase().includes(q)));
   };
-  $('#nb').onchange = drawItems; drawItems();
+  const inCart = (id) => st.cart.filter((l) => l.product_id === id).reduce((n, l) => n + l.qty, 0);
+  const drawList = () => {
+    const list = matches();
+    $('#nlist').innerHTML = list.map((p) => `<div class="no-item" data-pid="${p.id}">
+        <button type="button" class="no-row" data-add="${p.id}">
+          <span class="no-name">${esc(p.name)}${p.subcategory ? ` <span class="muted small">· ${esc(p.subcategory)}</span>` : ''}</span>
+          <span class="no-price">${fromP(p)}</span>
+          ${inCart(p.id) ? `<span class="no-count">${inCart(p.id)}</span>` : `<span class="no-plus">+</span>`}
+        </button>
+        <div class="no-opts hidden" id="opt-${p.id}"></div></div>`).join('') || '<p class="muted small" style="padding:.75rem">No matching items at this branch.</p>';
+    $$('[data-add]', view).forEach((b) => b.onclick = () => pick(byId(Number(b.dataset.add))));
+  };
+  const add = (p, opts) => {
+    const key = JSON.stringify(opts || {});
+    const line = st.cart.find((l) => l.product_id === p.id && l.key === key);
+    if (line) line.qty += 1; else st.cart.push({ product_id: p.id, key, opts: opts || {}, qty: 1 });
+    drawCart(); drawList();
+  };
+  const pick = (p) => {
+    if (!hasOpts(p)) return add(p);
+    const box = $(`#opt-${p.id}`);
+    if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+    $$('.no-opts', view).forEach((x) => x.classList.add('hidden'));
+    box.innerHTML = `${p.options.map((g, gi) => `<div class="no-og"><span class="small"><b>${esc(g.name)}</b>${g.type === 'many' ? ' <span class="muted">(optional)</span>' : ''}</span>
+        <div class="no-choices">${g.choices.map((c, ci) => `<label class="no-choice"><input type="${g.type === 'one' ? 'radio' : 'checkbox'}" name="o${p.id}-${gi}" value="${ci}" ${g.type === 'one' && ci === 0 ? 'checked' : ''}>
+          ${esc(c.label)}${c.add ? ` <span class="muted">+${peso(c.add)}</span>` : ''}</label>`).join('')}</div></div>`).join('')}
+      <div class="row between"><b class="small" id="op-${p.id}">${peso(optPrice(p, {}).price)}</b><button type="button" class="btn small" id="oa-${p.id}">Add to order</button></div>`;
+    box.classList.remove('hidden');
+    const read = () => {
+      const o = {};
+      p.options.forEach((g, gi) => {
+        const els = [...box.querySelectorAll(`input[name="o${p.id}-${gi}"]:checked`)].map((x) => Number(x.value));
+        if (g.type === 'one') o[gi] = els[0] ?? 0; else if (els.length) o[gi] = els;
+      });
+      return o;
+    };
+    box.onchange = () => { $(`#op-${p.id}`).textContent = peso(optPrice(p, read()).price); };
+    $(`#oa-${p.id}`).onclick = () => { add(p, read()); };
+  };
+  const drawCart = () => {
+    const lines = st.cart.map((l, i) => {
+      const p = byId(l.product_id); const { price, label: lab } = optPrice(p, l.opts);
+      return `<div class="no-line"><div><b class="small">${esc(p.name)}</b>${lab ? `<div class="muted small">${esc(lab)}</div>` : ''}</div>
+        <div class="stepper sm"><button type="button" data-dec="${i}" aria-label="Less">−</button><span>${l.qty}</span><button type="button" data-inc="${i}" aria-label="More">+</button></div>
+        <span class="price small">${peso(price * l.qty)}</span></div>`;
+    });
+    $('#ncart').innerHTML = lines.join('') || '<p class="muted small">Tap items on the left to add them.</p>';
+    $('#nt').textContent = peso(st.cart.reduce((s, l) => s + optPrice(byId(l.product_id), l.opts).price * l.qty, 0));
+    $$('[data-inc]', view).forEach((b) => b.onclick = () => { st.cart[b.dataset.inc].qty++; drawCart(); drawList(); });
+    $$('[data-dec]', view).forEach((b) => b.onclick = () => { const l = st.cart[b.dataset.dec]; if (--l.qty <= 0) st.cart.splice(b.dataset.dec, 1); drawCart(); drawList(); });
+  };
+  $('#nb').onchange = () => {
+    st.mid = Number($('#nb').value);
+    const dropped = st.cart.filter((l) => !soldHere(byId(l.product_id)));
+    st.cart = st.cart.filter((l) => soldHere(byId(l.product_id)));
+    if (dropped.length) toast(`${dropped.length} item(s) removed: not sold at this branch`, true);
+    drawCats(); drawList(); drawCart();
+  };
+  const nq = $('#nq');
+  nq.oninput = () => { st.q = nq.value; drawList(); };
+  nq.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); const first = matches()[0]; if (first) pick(first); } };
+  $('#nf').onchange = (e) => $('#naddr').classList.toggle('hidden', e.target.value !== 'delivery');
+  drawCats(); drawList(); drawCart(); nq.focus();
   onSubmit($('#no'), async (d) => {
-    const mid = Number(d.merchant_id);
-    const items = products.filter((p) => p.merchant_ids.includes(mid) && qty[p.id] > 0).map((p) => ({ product_id: p.id, qty: qty[p.id] }));
-    const r = await api('/api/staff/orders', { body: { ...d, merchant_id: mid, items } });
+    if (!st.cart.length) throw new Error('Add at least one item');
+    const r = await api('/api/staff/orders', { body: { ...d, merchant_id: st.mid, items: st.cart.map((l) => ({ product_id: l.product_id, qty: l.qty, opts: l.opts })) } });
+    S.newOrder = null;
     toast(`Order ${r.order.code} sent to ${r.order.merchant}`);
     location.hash = `#/order/${r.order.id}`;
   });
