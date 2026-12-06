@@ -1,4 +1,4 @@
-import { $, $$, esc, peso, when, pill, label, api, toast, onSubmit, brandIcon } from './common.js';
+import { $, $$, esc, peso, when, pill, statusPill, label, api, toast, onSubmit, brandIcon } from './common.js';
 import { icon, themeOf } from './icons.js';
 
 const state = {
@@ -576,9 +576,11 @@ async function renderOrders(view) {
             ${m ? logo(m) : ''}
             <div><b>${esc(o.merchant_name)}</b><div class="muted small">${esc(o.code)} · ${when(o.created_at)} · ${esc(label(o.fulfillment))}${o.delivery_area ? ` to ${esc(o.delivery_area)}` : ''}${o.schedule_at ? ` · for ${esc(o.schedule_at.replace('T', ' '))}` : ''}</div></div>
           </div>
-          <div class="row" style="gap:var(--space-2)">${pill(o.status)} ${pill(o.payment_status)}</div>
+          <div class="row" style="gap:var(--space-2)">${statusPill(o)} ${pill(o.payment_status)}</div>
         </div>
         ${tracker(o)}
+        ${o.status === 'cancelled' && o.cancelled_by && o.cancelled_by !== 'customer' && o.cancel_reason ? `<div class="panel bad small"><b>The shop cancelled this order:</b> ${esc(o.cancel_reason)}</div>` : ''}
+        ${o.payment_status === 'refund_due' ? `<p class="small muted">Your refund of ${peso(o.total)} is being processed. The shop will message you once it's sent.</p>` : ''}
         <div class="small">${o.items.map((i) => `${i.qty} × ${esc(i.name)}`).join(' · ')}</div>
         ${needsRef ? `<form class="pay-box" data-pay="${esc(o.code)}">
             <b class="small">${o.payment_status === 'rejected' ? 'Your payment was not confirmed. Send a new reference number.' : `Pay ${peso(o.total)} with ${esc(o.payment_channel || label(o.payment_method))}, then send the reference number.`}</b>
@@ -599,7 +601,8 @@ async function renderOrders(view) {
       <div class="stack">${reservations.map((r) => `
         <div class="card row between"><div class="row" style="gap:var(--space-3)"><span class="logo-badge" style="width:44px;height:44px;border-radius:14px">${icon('calendar', 22)}</span>
           <div><b>${esc(r.event_name || (r.kind === 'buffet' ? 'Buffet' : 'Table'))}</b><div class="muted small">${r.kind === 'buffet' ? 'Buffet' : 'Table'} for ${r.pax} · ${esc(r.event_date)} at ${esc(time12(r.event_time))} · ${esc(r.code)}</div></div></div>
-          <div class="row" style="gap:var(--space-2)">${pill(r.status)}${r.total ? ` <b class="price">${peso(r.total)}</b>` : ''}</div></div>`).join('')}</div></section>` : ''}`;
+          <div class="row" style="gap:var(--space-2)">${pill(r.status)}${r.total ? ` <b class="price">${peso(r.total)}</b>` : ''}
+            ${['pending', 'confirmed'].includes(r.status) && `${r.event_date}T${r.event_time}` > new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 16) ? `<button class="btn quiet small" data-rcancel="${r.id}">Cancel</button>` : ''}</div></div>`).join('')}</div></section>` : ''}`;
 
   $$('[data-pay]', view).forEach((f) => onSubmit(f, async (d) => {
     await api(`/api/my/orders/${encodeURIComponent(f.dataset.pay)}/payment`, { body: d });
@@ -608,7 +611,14 @@ async function renderOrders(view) {
   }));
   $$('[data-cancel]', view).forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('Cancel this order?')) return;
-    try { await api(`/api/my/orders/${encodeURIComponent(b.dataset.cancel)}/cancel`, { method: 'POST' }); toast('Order cancelled'); renderOrders(view); }
+    try {
+      const r = await api(`/api/my/orders/${encodeURIComponent(b.dataset.cancel)}/cancel`, { method: 'POST' });
+      toast(r.refund_due ? 'Order cancelled. The shop will refund your payment.' : 'Order cancelled'); renderOrders(view);
+    } catch (e) { toast(e.message, true); }
+  }));
+  $$('[data-rcancel]', view).forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Cancel this reservation? The Bistro will be told.')) return;
+    try { await api(`/api/my/reservations/${b.dataset.rcancel}/cancel`, { method: 'POST' }); toast('Reservation cancelled'); renderOrders(view); }
     catch (e) { toast(e.message, true); }
   }));
 }

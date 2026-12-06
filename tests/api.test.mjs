@@ -273,4 +273,48 @@ const upj = await up.json(); assert.equal(up.status, 200, JSON.stringify(upj));
 const got = await worker.fetch(new Request('https://x.test' + upj.url), env);
 assert.equal(got.status, 200); assert.equal(got.headers.get('content-type'), 'image/png');
 assert.equal((await worker.fetch(new Request('https://x.test/media/../secret'), env)).status, 404);
+
+// ---- order workflow rules
+{
+  const latte = (await cust('GET', '/api/catalog')).products.find((p) => p.name === 'Cafe Latte');
+  const place = async (extra = {}) => (await cust('POST', '/api/checkout', { items: [{ product_id: latte.id, merchant_id: 2, qty: 1, opts: { 0: 0 } }], fulfillment: 'delivery', address: 'x', payment_method: 'gcash', payment_ref: 'GC-1', ...extra })).orders[0];
+  // shop cancels a paid order: reason required, refund flagged, customer told
+  let o = await place();
+  await cafe2('POST', `/api/staff/orders/${o.id}/payment`, { payment_status: 'verified' });
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'cancelled' })).status, 400, 'reason required');
+  r = await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'cancelled', reason: 'Out of milk' });
+  assert.equal(r.order.status, 'cancelled'); assert.equal(r.order.payment_status, 'refund_due'); assert.equal(r.order.cancel_reason, 'Out of milk');
+  const msgs = (await cust('GET', '/api/my/messages/2')).messages;
+  assert.ok(msgs.some((m) => m.body.includes('Out of milk') && m.body.includes('refund')), 'customer told why and about the refund');
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'delivered' })).status, 400, 'cancelled is closed');
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/payment`, { payment_status: 'verified' })).status, 400);
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/payment`, { payment_status: 'refunded' })).order.payment_status, 'refunded');
+  assert.equal((await cust('POST', `/api/my/orders/${o.code}/payment`, { payment_ref: 'X' })).status, 400, 'no payment on cancelled');
+  assert.equal((await admin('POST', `/api/staff/orders/${o.id}/reassign`, { merchant_id: 1 })).status, 400, 'no moving cancelled orders');
+  r = await cafe2('GET', `/api/staff/orders/${o.id}`);
+  assert.deepEqual(r.order.events.map((e) => e.text.split(' ')[0]), ['Order', 'Payment', 'Cancelled:', 'Payment']);
+  assert.deepEqual(r.order.allowed, []);
+  // delivered can't go back to pending; admin can reopen a cancelled order
+  o = await place({ payment_method: 'cod', payment_ref: '' });
+  await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'delivered' });
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'pending' })).status, 400);
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'cancelled', reason: 'oops' })).status, 400);
+  assert.equal((await cafe2('POST', `/api/staff/orders/${o.id}/status`, { status: 'completed' })).ok, true);
+  assert.equal((await admin('POST', `/api/staff/orders/${o.id}/status`, { status: 'delivered' })).ok, true, 'admin can correct');
+  // customer cancels a pending GCash order → refund due, summary excludes it from "to verify"
+  o = await place();
+  r = await cust('POST', `/api/my/orders/${o.code}/cancel`); assert.equal(r.refund_due, true);
+  r = await cafe2('GET', '/api/staff/orders?payment=pending_verification'); assert.ok(!r.orders.some((x) => x.id === o.id));
+  r = await cafe2('GET', '/api/staff/summary'); assert.ok(r.summary.refunds_due >= 1);
+}
+// ---- customers can cancel their own upcoming reservation
+{
+  const fmt2 = (d) => new Date(Date.now() + 8 * 3600e3 + d * 86400e3).toISOString().slice(0, 10);
+  r = await cust('POST', '/api/reservations', { event_name: 'Cancel me', pax: 10, event_date: fmt2(2), event_time: '12:00' });
+  const id = (await cust('GET', '/api/my/reservations')).reservations.find((x) => x.code === r.code).id;
+  const other = client(); await other('POST', '/api/auth/register', { name: 'Other', mobile: '09175550000', location: 'X', password: 'otherpass1' });
+  assert.equal((await other('POST', `/api/my/reservations/${id}/cancel`)).status, 404, 'not their reservation');
+  assert.equal((await cust('POST', `/api/my/reservations/${id}/cancel`)).ok, true);
+  assert.equal((await cust('POST', `/api/my/reservations/${id}/cancel`)).status, 400);
+}
 console.log('ALL TESTS PASSED');

@@ -9,7 +9,44 @@ const TABLE_MIN_PAX = 10;           // group table reservation
 const BISTRO_DEFAULT_HOURS = ['11:00', '21:00'];
 
 const ORDER_STATUSES = ['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'];
-const PAYMENT_STATUSES = ['unpaid', 'pending_verification', 'verified', 'rejected'];
+const PAYMENT_STATUSES = ['unpaid', 'pending_verification', 'verified', 'rejected', 'refund_due', 'refunded'];
+// Which status a shop may move an order to: any later step (skipping is fine), one step back to undo a mis-tap,
+// and cancel before delivery. Delivered orders can only be completed (or undone one step); completed and cancelled
+// orders are closed, and only admin can reopen them.
+const FLOW = ['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed'];
+function allowedMoves(role, status) {
+  if (role === 'admin') return ORDER_STATUSES.filter((x) => x !== status);
+  const i = FLOW.indexOf(status);
+  if (i < 0 || status === 'completed') return [];
+  const moves = FLOW.slice(i + 1);
+  if (i > 0) moves.push(FLOW[i - 1]);
+  if (i < FLOW.indexOf('delivered')) moves.push('cancelled');
+  return moves;
+}
+const PAID_STATES = ['verified', 'pending_verification'];
+async function logEvent(env, orderId, actor, text) {
+  await env.DB.prepare('INSERT INTO order_events (order_id, actor, text) VALUES (?,?,?)').bind(orderId, actor, text).run();
+}
+const STATUS_WORDS = { pending: 'waiting for store', confirmed: 'confirmed', preparing: 'preparing', dispatched: 'out for delivery', delivered: 'delivered', completed: 'completed', cancelled: 'cancelled' };
+const statusWord = (st, fulfillment) => fulfillment === 'pickup' && st === 'dispatched' ? 'ready for pickup' : fulfillment === 'pickup' && st === 'delivered' ? 'picked up' : STATUS_WORDS[st] || st;
+const PAY_WORDS = { unpaid: 'unpaid', pending_verification: 'pending verification', verified: 'verified (paid)', rejected: 'rejected', refund_due: 'refund due', refunded: 'refunded' };
+const staffActor = (s) => s.role === 'admin' ? `Admin (${s.username})` : `${s.name || s.username}`;
+// Cancel an order: record who and why, flag a refund if money was sent, and tell the customer in the shop chat
+async function cancelOrder(env, o, { by, actor, reason, staffId }) {
+  const refund = PAID_STATES.includes(o.payment_status) && ['gcash', 'bank'].includes(o.payment_method);
+  await env.DB.prepare(`UPDATE orders SET status = 'cancelled', cancel_reason = ?, cancelled_by = ?,
+      payment_status = CASE WHEN ? THEN 'refund_due' ELSE payment_status END, updated_at = datetime('now') WHERE id = ?`)
+    .bind(reason, by, refund ? 1 : 0, o.id).run();
+  await logEvent(env, o.id, actor, `Cancelled: ${reason}${refund ? ' · refund due' : ''}`);
+  if (o.customer_id && by !== 'customer') {
+    const paidVia = o.payment_channel || (o.payment_method === 'bank' ? 'bank transfer' : 'GCash');
+    await env.DB.prepare('INSERT INTO messages (customer_id, merchant_id, sender, staff_id, body) VALUES (?,?,?,?,?)').bind(
+      o.customer_id, o.merchant_id, 'staff', staffId ?? null,
+      `Sorry, we had to cancel your order ${o.code}. Reason: ${reason}.${refund ? ` We'll refund your ${paidVia} payment of ₱${o.total} and message you once it's sent.` : ''}`
+    ).run();
+  }
+  return refund;
+}
 const PAYMENT_METHODS = ['gcash', 'maya', 'bank', 'cod', 'pay_at_branch'];
 // stored method (DB constraint) and the channel shown to people
 const PAY_CHANNEL = { gcash: ['gcash', 'GCash'], maya: ['gcash', 'Maya'], bank: ['bank', 'Bank transfer'], cod: ['cod', 'Cash on delivery'], pay_at_branch: ['pay_at_branch', 'Pay at branch'] };
@@ -393,6 +430,7 @@ async function insertOrder(env, g, o) {
   await env.DB.batch(g.lines.map((l) =>
     env.DB.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?,?,?,?,?)')
       .bind(res.id, l.product_id, l.name, l.price, l.qty)));
+  await logEvent(env, res.id, o.staff_id ? (o.actor || 'Admin') : o.customer_name, o.staff_id ? 'Order placed for the customer' : `Order placed${o.payment_ref ? ` · payment ref ${o.payment_ref}` : ''}`);
   return { id: res.id, code, merchant: g.merchant.name, total: money(g.subtotal + fee), payment_info: g.merchant.payment_info };
 }
 
@@ -427,6 +465,7 @@ async function orderWithItems(env, id) {
        FROM orders o JOIN merchants m ON m.id = o.merchant_id WHERE o.id = ?`).bind(id).first();
   if (!order) return null;
   order.items = (await env.DB.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY id').bind(id).all()).results;
+  order.events = (await env.DB.prepare('SELECT actor, text, created_at FROM order_events WHERE order_id = ? ORDER BY id').bind(id).all()).results;
   return order;
 }
 
@@ -542,9 +581,11 @@ async function route(request, env, url) {
     const [method, channel] = PAY_CHANNEL[b.payment_method === 'bank' ? 'bank' : b.payment_method === 'maya' ? 'maya' : 'gcash'];
     const o = await env.DB.prepare('SELECT * FROM orders WHERE code = ? AND customer_id = ?').bind(match[1], u.id).first();
     if (!o) fail(404, 'Order not found');
-    if (o.payment_status === 'verified') fail(400, 'Payment already verified');
+    if (o.status === 'cancelled') fail(400, 'This order was cancelled, so no payment is needed');
+    if (!['unpaid', 'rejected', 'pending_verification'].includes(o.payment_status)) fail(400, 'Payment already verified');
     await env.DB.prepare(`UPDATE orders SET payment_method = ?, payment_channel = ?, payment_ref = ?, payment_status = 'pending_verification',
       updated_at = datetime('now') WHERE id = ?`).bind(method, channel, ref, o.id).run();
+    await logEvent(env, o.id, u.name, `Sent ${channel || method} reference ${ref}`);
     return json({ ok: true });
   }
 
@@ -553,8 +594,8 @@ async function route(request, env, url) {
     const o = await env.DB.prepare('SELECT * FROM orders WHERE code = ? AND customer_id = ?').bind(match[1], u.id).first();
     if (!o) fail(404, 'Order not found');
     if (o.status !== 'pending') fail(400, 'This order is already being processed. Please message the store.');
-    await env.DB.prepare(`UPDATE orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?`).bind(o.id).run();
-    return json({ ok: true });
+    const refund = await cancelOrder(env, o, { by: 'customer', actor: u.name, reason: 'Cancelled by the customer' });
+    return json({ ok: true, refund_due: refund });
   }
 
   // ---------- customer messages (merchant id or "assistant")
@@ -629,6 +670,21 @@ async function route(request, env, url) {
     return json({ reservations: rows });
   }
 
+  if ((match = p.match(/^\/api\/my\/reservations\/(\d+)\/cancel$/)) && m === 'POST') {
+    const u = await requireCustomer(request, env);
+    const r = await env.DB.prepare('SELECT * FROM reservations WHERE id = ? AND customer_id = ?').bind(int(match[1]), u.id).first();
+    if (!r) fail(404, 'Reservation not found');
+    if (!['pending', 'confirmed'].includes(r.status)) {
+      fail(400, r.status === 'cancelled' ? 'This reservation is already cancelled' : 'Please message the Bistro to change this reservation');
+    }
+    const at = manilaAt(`${r.event_date}T${r.event_time}`);
+    if (at && at.ts < Date.now()) fail(400, 'This reservation has already passed');
+    await env.DB.prepare(`UPDATE reservations SET status = 'cancelled' WHERE id = ?`).bind(r.id).run();
+    await env.DB.prepare('INSERT INTO messages (customer_id, merchant_id, sender, body) VALUES (?,?,?,?)')
+      .bind(u.id, r.merchant_id, 'customer', `I cancelled my reservation ${r.code} (${r.event_name || 'event'}, ${r.event_date} ${r.event_time}, ${r.pax} guests).`).run();
+    return json({ ok: true });
+  }
+
   // ================================================================ STAFF
   if (p === '/api/staff/login' && m === 'POST') {
     const b = await body(request);
@@ -670,7 +726,8 @@ async function route(request, env, url) {
     const status = url.searchParams.get('status');
     if (status === 'open') where.push(`o.status NOT IN ('delivered','completed','cancelled')`);
     else if (ORDER_STATUSES.includes(status)) { where.push('o.status = ?'); args.push(status); }
-    if (url.searchParams.get('payment') === 'pending_verification') where.push(`o.payment_status = 'pending_verification'`);
+    if (url.searchParams.get('payment') === 'pending_verification') where.push(`o.payment_status = 'pending_verification' AND o.status <> 'cancelled'`);
+    if (url.searchParams.get('payment') === 'refund_due') where.push(`o.payment_status = 'refund_due'`);
     const q = str(url.searchParams.get('q'), 60);
     if (q) { where.push('(o.code LIKE ? OR o.customer_name LIKE ?)'); args.push(`%${q}%`, `%${q}%`); }
     const rows = (await env.DB.prepare(
@@ -691,7 +748,7 @@ async function route(request, env, url) {
     const targetMerchant = int(b.merchant_id);
     const items = (b.items || []).map((i) => ({ ...i, merchant_id: targetMerchant }));
     const groups = await priceItems(env, items, opts.at);
-    const created = await insertOrder(env, groups[0], { ...opts, staff_id: s.id, customer_name, customer_contact });
+    const created = await insertOrder(env, groups[0], { ...opts, staff_id: s.id, actor: staffActor(s), customer_name, customer_contact });
     if (opts.payment_ref) {
       await env.DB.prepare(`UPDATE orders SET payment_status = 'verified' WHERE id = ?`).bind(created.id).run();
     }
@@ -702,6 +759,7 @@ async function route(request, env, url) {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
     const o = await orderWithItems(env, int(match[1]));
     if (!o || !canActOnMerchant(s, o.merchant_id)) fail(404, 'Order not found');
+    o.allowed = allowedMoves(s.role, o.status);
     return json({ order: o });
   }
 
@@ -710,19 +768,44 @@ async function route(request, env, url) {
     const o = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(int(match[1])).first();
     if (!o || !canActOnMerchant(s, o.merchant_id)) fail(404, 'Order not found');
     const b = await body(request);
+    const actor = staffActor(s);
     if (match[2] === 'status') {
       if (!ORDER_STATUSES.includes(b.status)) fail(400, 'Invalid status');
-      await env.DB.prepare(`UPDATE orders SET status = ?, updated_at = datetime('now'),
-        dispatched_at = CASE WHEN ? = 'dispatched' THEN datetime('now') ELSE dispatched_at END WHERE id = ?`)
-        .bind(b.status, b.status, o.id).run();
+      if (b.status === o.status) fail(400, `The order is already ${statusWord(o.status, o.fulfillment)}`);
+      if (!allowedMoves(s.role, o.status).includes(b.status)) {
+        fail(400, ['delivered', 'completed', 'cancelled'].includes(o.status)
+          ? `This order is already ${statusWord(o.status, o.fulfillment)} and closed. Ask the admin if it needs to be reopened.`
+          : `Can't change from ${statusWord(o.status, o.fulfillment)} to ${statusWord(b.status, o.fulfillment)}`);
+      }
+      if (b.status === 'cancelled') {
+        const reason = str(b.reason, 300);
+        if (reason.length < 3) fail(400, 'Give a reason for cancelling. The customer will see it.');
+        await cancelOrder(env, o, { by: s.role === 'admin' ? 'admin' : 'shop', actor, reason, staffId: s.id });
+      } else {
+        await env.DB.prepare(`UPDATE orders SET status = ?, updated_at = datetime('now'),
+          cancel_reason = CASE WHEN ? = 'cancelled' THEN NULL ELSE cancel_reason END,
+          dispatched_at = CASE WHEN ? = 'dispatched' THEN datetime('now') ELSE dispatched_at END WHERE id = ?`)
+          .bind(b.status, o.status, b.status, o.id).run();
+        await logEvent(env, o.id, actor, o.status === 'cancelled' ? `Reopened as ${statusWord(b.status, o.fulfillment)}` : `Marked ${statusWord(b.status, o.fulfillment)}`);
+      }
     } else if (match[2] === 'payment') {
       if (!PAYMENT_STATUSES.includes(b.payment_status)) fail(400, 'Invalid payment status');
+      if (b.payment_status === o.payment_status) fail(400, `Payment is already ${PAY_WORDS[o.payment_status]}`);
+      if (s.role !== 'admin') {
+        if (o.status === 'cancelled' && !(o.payment_status === 'refund_due' && b.payment_status === 'refunded')) {
+          fail(400, o.payment_status === 'refund_due' ? 'This order was cancelled. Send the refund, then mark it refunded.' : 'This order was cancelled');
+        }
+        if (['refund_due', 'refunded'].includes(b.payment_status) && o.status !== 'cancelled') fail(400, 'Refunds are for cancelled orders');
+      }
       await env.DB.prepare(`UPDATE orders SET payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
         .bind(b.payment_status, o.id).run();
+      await logEvent(env, o.id, actor, `Payment ${PAY_WORDS[b.payment_status]}`);
     } else {
       if (s.role !== 'admin') fail(403, 'Only admin can move orders between branches');
+      if (!['pending', 'confirmed'].includes(o.status)) fail(400, 'Only orders that are waiting or confirmed can be moved to another branch');
       const target = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(int(b.merchant_id)).first();
       if (!target) fail(400, 'Branch not found');
+      if (target.id === o.merchant_id) fail(400, 'The order is already at that branch');
       // every item must also be sold at the target branch
       const { products } = await loadCatalog(env, true);
       const items = (await env.DB.prepare('SELECT product_id, name FROM order_items WHERE order_id = ?').bind(o.id).all()).results;
@@ -730,7 +813,9 @@ async function route(request, env, url) {
         const pr = products.find((x) => x.id === it.product_id);
         if (!pr || !pr.merchant_ids.includes(target.id)) fail(400, `${it.name} is not sold at ${target.name}`);
       }
+      const from = await env.DB.prepare('SELECT name FROM merchants WHERE id = ?').bind(o.merchant_id).first();
       await env.DB.prepare(`UPDATE orders SET merchant_id = ?, updated_at = datetime('now') WHERE id = ?`).bind(target.id, o.id).run();
+      await logEvent(env, o.id, actor, `Moved from ${from?.name} to ${target.name}`);
     }
     return json({ ok: true, order: await orderWithItems(env, o.id) });
   }
@@ -1030,7 +1115,8 @@ async function route(request, env, url) {
       `SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
               SUM(CASE WHEN status IN ('confirmed','preparing') THEN 1 ELSE 0 END) AS in_progress,
               SUM(CASE WHEN status = 'dispatched' THEN 1 ELSE 0 END) AS dispatched,
-              SUM(CASE WHEN payment_status = 'pending_verification' THEN 1 ELSE 0 END) AS to_verify,
+              SUM(CASE WHEN payment_status = 'pending_verification' AND status <> 'cancelled' THEN 1 ELSE 0 END) AS to_verify,
+              SUM(CASE WHEN payment_status = 'refund_due' THEN 1 ELSE 0 END) AS refunds_due,
               SUM(CASE WHEN date(created_at, '+8 hours') = date('now', '+8 hours') AND status <> 'cancelled' THEN total ELSE 0 END) AS sales_today
          FROM orders ${scope}`).bind(...args).first();
     return json({ summary: row });

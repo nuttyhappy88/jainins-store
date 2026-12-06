@@ -1,4 +1,4 @@
-import { $, $$, esc, peso, when, pill, label, api, toast, onSubmit, printChecklist } from './common.js';
+import { $, $$, esc, peso, when, pill, statusPill, statusText, label, api, toast, onSubmit, printChecklist } from './common.js';
 
 const S = { me: null, merchants: [], orderFilter: 'open', merchantFilter: '', q: '' };
 const isAdmin = () => S.me?.role === 'admin';
@@ -157,11 +157,14 @@ function renderLogin() {
 // ---------------------------------------------------------------- orders
 async function renderOrders(view) {
   const qs = new URLSearchParams();
-  if (S.orderFilter === 'verify') qs.set('payment', 'pending_verification'); else if (S.orderFilter) qs.set('status', S.orderFilter);
+  if (S.orderFilter === 'verify') qs.set('payment', 'pending_verification');
+  else if (S.orderFilter === 'refund') qs.set('payment', 'refund_due');
+  else if (S.orderFilter) qs.set('status', S.orderFilter);
   if (S.merchantFilter) qs.set('merchant_id', S.merchantFilter);
   if (S.q) qs.set('q', S.q);
   const [{ orders }, { summary }] = await Promise.all([api('/api/staff/orders?' + qs), api('/api/staff/summary')]);
-  const filters = [['open', 'Open'], ['pending', 'New'], ['verify', 'Payment to verify'], ['preparing', 'Preparing'], ['dispatched', 'Dispatched'], ['', 'All']];
+  const filters = [['open', 'Open'], ['pending', 'New'], ['verify', 'Payment to verify'], ['preparing', 'Preparing'], ['dispatched', 'Dispatched'],
+    ...(summary.refunds_due ? [['refund', `Refunds due (${summary.refunds_due})`]] : []), ['cancelled', 'Cancelled'], ['', 'All']];
   view.innerHTML = `
     <div class="stats" style="margin-bottom:1rem">
       <div class="card stat"><span class="muted small">New orders</span><b>${summary.pending || 0}</b></div>
@@ -187,7 +190,7 @@ async function renderOrders(view) {
         <td class="small">${esc(o.fulfillment)}${o.schedule_at ? `<div class="muted">${esc(o.schedule_at.replace('T', ' '))}</div>` : ''}</td>
         <td class="price">${peso(o.total)}</td>
         <td>${pill(o.payment_status)}<div class="muted small">${esc(o.payment_channel || label(o.payment_method))}</div></td>
-        <td>${pill(o.status)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">No orders here.</td></tr>`}</tbody>
+        <td>${statusPill(o)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">No orders here.</td></tr>`}</tbody>
     </table></div>`;
   $$('[data-f]', view).forEach((b) => b.onclick = () => { S.orderFilter = b.dataset.f; renderOrders(view); });
   $$('tr[data-id]', view).forEach((tr) => tr.onclick = () => { location.hash = `#/order/${tr.dataset.id}`; });
@@ -198,37 +201,60 @@ async function renderOrders(view) {
 
 async function renderOrder(view, id) {
   const { order: o } = await api(`/api/staff/orders/${id}`);
-  const next = NEXT[o.status];
+  const st = (x) => statusText(x, o.fulfillment);
+  const next = NEXT[o.status] && o.allowed.includes(NEXT[o.status]) ? NEXT[o.status] : null;
+  const prev = FLOW_ORDER[FLOW_ORDER.indexOf(o.status) - 1];
+  const back = o.status !== 'cancelled' && prev && o.allowed.includes(prev) ? prev : null;
+  const others = o.allowed.filter((x) => x !== next && x !== back && x !== 'cancelled');
+  const canCancel = o.allowed.includes('cancelled');
+  const closed = ['delivered', 'completed', 'cancelled'].includes(o.status);
+  const paidOnline = ['gcash', 'bank'].includes(o.payment_method);
+  const payButtons = o.status === 'cancelled'
+    ? (o.payment_status === 'refund_due' ? `<div class="panel warn small"><b>Refund due.</b> Send ${peso(o.total)} back to the customer${o.payment_ref ? ` (paid with ref ${esc(o.payment_ref)})` : ''}, then mark it refunded.</div>
+        <button class="btn small" data-pay="refunded">Mark refunded</button>` : '')
+    : `<div class="row">
+        <button class="btn ok small" data-pay="verified" ${o.payment_status === 'verified' ? 'disabled' : ''}>${paidOnline ? 'Verify paid' : 'Mark paid'}</button>
+        ${paidOnline ? `<button class="btn bad small" data-pay="rejected" ${o.payment_status === 'rejected' ? 'disabled' : ''}>Reject</button>` : ''}
+        ${o.payment_status !== 'unpaid' ? `<button class="btn ghost small" data-pay="unpaid">Mark unpaid</button>` : ''}</div>`;
   view.innerHTML = `
     <a href="#/" class="small">← Orders</a>
     <div class="grid wide" style="margin-top:.5rem">
       <div class="card stack">
-        <div class="row between"><h1>${esc(o.code)}</h1><div class="row">${pill(o.status)} ${pill(o.payment_status)}</div></div>
+        <div class="row between"><h1>${esc(o.code)}</h1><div class="row">${statusPill(o)} ${pill(o.payment_status)}</div></div>
         <div class="muted small">${esc(o.merchant_name)} · placed ${when(o.created_at)}${o.placed_by_staff ? ' by admin' : ''}${o.dispatched_at ? ` · dispatched ${when(o.dispatched_at)}` : ''}</div>
+        ${o.status === 'cancelled' && o.cancel_reason ? `<div class="panel bad small"><b>Cancelled${o.cancelled_by ? ` by ${esc(o.cancelled_by === 'shop' ? 'the shop' : o.cancelled_by === 'customer' ? 'the customer' : 'admin')}` : ''}:</b> ${esc(o.cancel_reason)}</div>` : ''}
         <div><b>${esc(o.customer_name)}</b> · ${esc(o.customer_contact)}</div>
         <div>${esc(label(o.fulfillment))}${o.delivery_area ? ` · <b>${esc(o.delivery_area)}</b>` : ''}${o.address ? ': ' + esc(o.address) : ''}${o.schedule_at ? `<br><span class="muted small">Wanted: ${esc(o.schedule_at.replace('T', ' '))}</span>` : ''}</div>
         ${o.notes ? `<div class="panel warn"><b>Note:</b> ${esc(o.notes)}</div>` : ''}
         <h3>Dispatch checklist</h3>
         <div>${o.items.map((i) => `<label class="line" style="font-weight:400;cursor:pointer">
-            <span><input type="checkbox" data-item="${i.id}" ${i.checked ? 'checked' : ''} style="width:auto;margin-right:.5rem">${i.qty} × ${esc(i.name)}</span><span></span><span class="right">${peso(i.price * i.qty)}</span></label>`).join('')}</div>
+            <span><input type="checkbox" data-item="${i.id}" ${i.checked ? 'checked' : ''} ${o.status === 'cancelled' ? 'disabled' : ''} style="width:auto;margin-right:.5rem">${i.qty} × ${esc(i.name)}</span><span></span><span class="right">${peso(i.price * i.qty)}</span></label>`).join('')}</div>
         <div class="row between small"><span>Subtotal</span><span>${peso(o.subtotal)}</span></div>
         ${o.delivery_fee ? `<div class="row between small"><span>Delivery</span><span>${peso(o.delivery_fee)}</span></div>` : ''}
         <div class="row between"><b>Total</b><b class="price">${peso(o.total)}</b></div>
         <button class="btn ghost" id="print">Print checklist (58mm thermal)</button>
+        ${o.events?.length ? `<h3>History</h3><ol class="history small">${o.events.map((e) => `<li><span class="muted">${when(e.created_at)}</span> · <b>${esc(e.actor)}</b>: ${esc(e.text)}</li>`).join('')}</ol>` : ''}
       </div>
       <div class="stack">
         <div class="card stack"><h3>Order status</h3>
-          ${next && o.status !== 'cancelled' ? `<button class="btn" data-status="${next}">Mark as ${label(next)}</button>` : ''}
-          <select id="status">${['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'].map((s) => `<option ${s === o.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
-          <button class="btn ghost small" id="set-status">Set status</button></div>
+          ${next ? `<button class="btn" data-status="${next}">Mark as ${esc(st(next).toLowerCase())}</button>` : ''}
+          ${back ? `<button class="btn ghost small" data-status="${back}">Undo: back to ${esc(st(back).toLowerCase())}</button>` : ''}
+          ${others.length ? `<div class="row" style="gap:.5rem;flex-wrap:nowrap">
+            <select id="other-status" aria-label="${o.status === 'cancelled' ? 'Reopen as' : 'Other status'}"><option value="">${o.status === 'cancelled' ? 'Reopen as…' : 'Other status…'}</option>${others.map((x) => `<option value="${x}">${esc(st(x))}</option>`).join('')}</select>
+            <button class="btn ghost small" id="set-other">Set</button></div>` : ''}
+          ${closed && !o.allowed.length ? `<p class="muted small">This order is closed. Ask the admin if it needs to be changed.</p>` : ''}
+          ${canCancel ? `<details id="cancel-box"><summary class="small" style="cursor:pointer;color:var(--bad, #b42318)">Cancel this order…</summary>
+            <form id="cancel-form" class="stack" style="margin-top:.5rem">
+              <label for="cr" class="small">Reason (the customer will see this)</label>
+              <input id="cr" name="reason" required minlength="3" maxlength="300" placeholder="e.g. Sold out of carrot cake today">
+              ${PAID(o) ? `<p class="small muted">The customer has paid ${peso(o.total)}. The order will be marked <b>refund due</b>.</p>` : ''}
+              <button class="btn bad small" type="submit">Cancel order</button></form></details>` : ''}
+        </div>
         <div class="card stack"><h3>Payment</h3>
           <div>${esc(o.payment_channel || label(o.payment_method))}${o.payment_ref ? ` · Ref <b>${esc(o.payment_ref)}</b>` : ''}</div>
-          <p class="muted small">Check your GCash / bank app for this reference and amount (${peso(o.total)}) before verifying.</p>
-          <div class="row">
-            <button class="btn ok small" data-pay="verified">Verify paid</button>
-            <button class="btn bad small" data-pay="rejected">Reject</button>
-            <button class="btn ghost small" data-pay="unpaid">Mark unpaid</button></div></div>
-        ${isAdmin() ? `<div class="card stack"><h3>Send to another branch</h3>
+          ${o.status !== 'cancelled' && paidOnline ? `<p class="muted small">Check your GCash / bank app for this reference and amount (${peso(o.total)}) before verifying.</p>` : ''}
+          ${payButtons}</div>
+        ${isAdmin() && ['pending', 'confirmed'].includes(o.status) ? `<div class="card stack"><h3>Send to another branch</h3>
           <select id="reassign">${S.merchants.map((m) => `<option value="${m.id}" ${m.id === o.merchant_id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
           <button class="btn ghost small" id="do-reassign">Move order</button></div>` : ''}
         ${o.customer_id ? `<a class="btn ghost" href="#/inbox/${o.customer_id}/${o.merchant_id}">Message customer</a>` : ''}
@@ -239,8 +265,15 @@ async function renderOrder(view, id) {
     try { await api(`/api/staff/orders/${o.id}/${path}`, { body: bodyData }); toast(msg); renderOrder(view, id); }
     catch (e) { toast(e.message, true); }
   };
-  $$('[data-status]', view).forEach((b) => b.onclick = () => act('status', { status: b.dataset.status }, `Marked ${label(b.dataset.status)}`));
-  $('#set-status').onclick = () => act('status', { status: $('#status').value }, 'Status updated');
+  $$('[data-status]', view).forEach((b) => b.onclick = () => {
+    const to = b.dataset.status;
+    if (to === 'dispatched' && o.items.some((i) => !i.checked) && !confirm('Some items on the checklist are not ticked. Send it out anyway?')) return;
+    act('status', { status: to }, `Marked ${st(to).toLowerCase()}`);
+  });
+  const so = $('#set-other');
+  if (so) so.onclick = () => { const to = $('#other-status').value; if (to) act('status', { status: to }, `Marked ${st(to).toLowerCase()}`); };
+  const cf = $('#cancel-form');
+  if (cf) onSubmit(cf, (d) => act('status', { status: 'cancelled', reason: d.reason }, 'Order cancelled. The customer has been messaged.'));
   $$('[data-pay]', view).forEach((b) => b.onclick = () => act('payment', { payment_status: b.dataset.pay }, 'Payment updated'));
   const ra = $('#do-reassign'); if (ra) ra.onclick = () => act('reassign', { merchant_id: Number($('#reassign').value) }, 'Order moved');
   $$('[data-item]', view).forEach((cb) => cb.onchange = async () => {
@@ -250,6 +283,8 @@ async function renderOrder(view, id) {
   });
   $('#print').onclick = () => printChecklist(o);
 }
+const FLOW_ORDER = ['pending', 'confirmed', 'preparing', 'dispatched', 'delivered', 'completed', 'cancelled'];
+const PAID = (o) => ['verified', 'pending_verification'].includes(o.payment_status) && ['gcash', 'bank'].includes(o.payment_method);
 
 // ---------------------------------------------------------------- admin: new order to a branch
 async function renderNewOrder(view) {

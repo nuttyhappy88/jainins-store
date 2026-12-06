@@ -3,6 +3,7 @@ PRAGMA foreign_keys = ON;
 
 DROP TABLE IF EXISTS reservations;
 DROP TABLE IF EXISTS messages;
+DROP TABLE IF EXISTS order_events;
 DROP TABLE IF EXISTS order_items;
 DROP TABLE IF EXISTS orders;
 DROP TABLE IF EXISTS checkouts;
@@ -124,7 +125,7 @@ CREATE TABLE orders (
   payment_method  TEXT NOT NULL CHECK (payment_method IN ('gcash','bank','cod','pay_at_branch')),
   payment_ref     TEXT,
   payment_status  TEXT NOT NULL DEFAULT 'unpaid'
-                  CHECK (payment_status IN ('unpaid','pending_verification','verified','rejected')),
+                  CHECK (payment_status IN ('unpaid','pending_verification','verified','rejected','refund_due','refunded')),
   status          TEXT NOT NULL DEFAULT 'pending'
                   CHECK (status IN ('pending','confirmed','preparing','dispatched','delivered','completed','cancelled')),
   subtotal        REAL NOT NULL,
@@ -133,11 +134,22 @@ CREATE TABLE orders (
   dispatched_at   TEXT,
   delivery_area   TEXT,
   payment_channel TEXT,                      -- e.g. GCash, Maya (payment_method stays within the CHECK list)
+  cancel_reason   TEXT,
+  cancelled_by    TEXT,                      -- customer | shop | admin
   created_at      TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX idx_orders_merchant ON orders(merchant_id, status);
 CREATE INDEX idx_orders_customer ON orders(customer_id);
+
+CREATE TABLE order_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id   INTEGER NOT NULL REFERENCES orders(id),
+  actor      TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX idx_order_events ON order_events(order_id);
 
 CREATE TABLE order_items (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

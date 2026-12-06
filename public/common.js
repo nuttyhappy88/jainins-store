@@ -22,9 +22,13 @@ const STATUS = {
   pending: ['wait', 'Waiting for store'], confirmed: ['go', 'Confirmed'], preparing: ['go', 'Preparing'],
   dispatched: ['go', 'On the way'], delivered: ['ok', 'Delivered'], completed: ['ok', 'Completed'], cancelled: ['', 'Cancelled'],
   unpaid: ['', 'Unpaid'], pending_verification: ['wait', 'Pending verification'], verified: ['ok', 'Payment verified'], rejected: ['bad', 'Payment rejected'],
-  downpayment_paid: ['ok', 'Down payment paid'],
+  downpayment_paid: ['ok', 'Down payment paid'], refund_due: ['bad', 'Refund due'], refunded: ['', 'Refunded'],
 };
 export const pill = (s) => { const [c, t] = STATUS[s] || ['', label(s)]; return `<span class="pill ${c}">${esc(t)}</span>`; };
+// Order status words depend on pickup vs delivery
+export const statusText = (st, fulfillment) => fulfillment === 'pickup' && st === 'dispatched' ? 'Ready for pickup'
+  : fulfillment === 'pickup' && st === 'delivered' ? 'Picked up' : (STATUS[st] || ['', label(st)])[1];
+export const statusPill = (o) => `<span class="pill ${(STATUS[o.status] || [''])[0]}">${esc(statusText(o.status, o.fulfillment))}</span>`;
 
 export async function api(path, opts = {}) {
   const res = await fetch(path, {
