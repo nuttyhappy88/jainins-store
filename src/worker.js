@@ -182,6 +182,7 @@ async function sessionUser(request, env, kind) {
   const table = kind === 'staff' ? 'staff' : 'customers';
   const user = await env.DB.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(s.user_id).first();
   if (user) delete user.password_hash;
+  if (user && kind === 'staff') user.merchant_ids = await staffShops(env, user);
   return user;
 }
 
@@ -200,7 +201,19 @@ async function requireStaff(request, env, roles) {
 
 // Which merchant(s) a staff member may act on
 function canActOnMerchant(staff, merchantId) {
-  return staff.role === 'admin' || (staff.role === 'merchant' && staff.merchant_id === merchantId);
+  return staff.role === 'admin' || (staff.role === 'merchant' && (staff.merchant_ids || [staff.merchant_id]).includes(merchantId));
+}
+// Shops a staff account works for: its main shop plus any extra shops (one login can run e.g. Cafe Siquijor + Bistro)
+async function staffShops(env, st) {
+  if (st.role !== 'merchant' || !st.merchant_id) return [];
+  const extra = (await env.DB.prepare('SELECT merchant_id FROM staff_shops WHERE staff_id = ? ORDER BY merchant_id').bind(st.id).all()).results.map((r) => r.merchant_id);
+  return [st.merchant_id, ...extra.filter((x) => x !== st.merchant_id)];
+}
+// SQL filter for a shop staff account's shops; null for admin
+function shopScope(st, col) {
+  if (st.role !== 'merchant') return null;
+  const ids = st.merchant_ids?.length ? st.merchant_ids : [st.merchant_id];
+  return { sql: `${col} IN (${ids.map(() => '?').join(',')})`, args: ids };
 }
 
 // ---------------------------------------------------------------- time, hours, schedules (Asia/Manila)
@@ -469,6 +482,32 @@ async function orderWithItems(env, id) {
   return order;
 }
 
+// ---------------------------------------------------------------- staff accounts
+const USERNAME_RE = /^[a-z0-9._@+-][a-z0-9 ._@+-]{1,78}[a-z0-9._@+-]$/;
+const cleanUsername = (u) => String(u || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 80);
+// role from the form: owner (super admin) | admin | merchant (shop staff) | assistant
+function readStaffAccount(b, me) {
+  const role = b.role === 'owner' ? 'owner' : ['admin', 'merchant', 'assistant'].includes(b.role) ? b.role : fail(400, 'Invalid role');
+  if ((role === 'owner' || role === 'admin') && !me.is_owner) fail(403, 'Only a super admin can create or change admin accounts');
+  const ids = role === 'merchant'
+    ? [...new Set((Array.isArray(b.merchant_ids) ? b.merchant_ids : [b.merchant_id]).map(int).filter(Boolean))]
+    : [];
+  if (role === 'merchant' && !ids.length) fail(400, 'Choose the shop(s) for this account');
+  return { role: role === 'owner' ? 'admin' : role, is_owner: role === 'owner' ? 1 : 0, merchant_ids: ids };
+}
+async function validShopIds(env, acct) {
+  if (!acct.merchant_ids.length) return [];
+  const found = (await env.DB.prepare(`SELECT id FROM merchants WHERE id IN (${acct.merchant_ids.map(() => '?').join(',')})`).bind(...acct.merchant_ids).all()).results.map((r) => r.id);
+  if (found.length !== acct.merchant_ids.length) fail(400, 'Shop not found');
+  return acct.merchant_ids;
+}
+async function setExtraShops(env, staffId, merchants) {
+  await env.DB.prepare('DELETE FROM staff_shops WHERE staff_id = ?').bind(staffId).run();
+  if (merchants.length > 1) {
+    await env.DB.batch(merchants.slice(1).map((mid) => env.DB.prepare('INSERT INTO staff_shops (staff_id, merchant_id) VALUES (?,?)').bind(staffId, mid)));
+  }
+}
+
 // ---------------------------------------------------------------- router
 
 async function route(request, env, url) {
@@ -488,9 +527,9 @@ async function route(request, env, url) {
     const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM staff').first();
     if (count.n > 0) fail(409, 'Setup already done');
     checkPassword(b.password);
-    const username = str(b.username, 40).toLowerCase();
+    const username = cleanUsername(b.username);
     if (!username) fail(400, 'Username required');
-    await env.DB.prepare('INSERT INTO staff (username, name, role, password_hash, must_change) VALUES (?,?,?,?,0)')
+    await env.DB.prepare('INSERT INTO staff (username, name, role, password_hash, must_change, is_owner) VALUES (?,?,?,?,0,1)')
       .bind(username, str(b.name, 80) || 'Administrator', 'admin', await hashPassword(b.password)).run();
     return json({ ok: true });
   }
@@ -688,7 +727,7 @@ async function route(request, env, url) {
   // ================================================================ STAFF
   if (p === '/api/staff/login' && m === 'POST') {
     const b = await body(request);
-    const s = await env.DB.prepare('SELECT * FROM staff WHERE username = ?').bind(str(b.username, 40).toLowerCase()).first();
+    const s = await env.DB.prepare('SELECT * FROM staff WHERE username = ?').bind(cleanUsername(b.username)).first();
     if (!s || !(await verifyPassword(String(b.password || ''), s.password_hash))) fail(401, 'Wrong username or password');
     const token = await createSession(env, 'staff', s.id);
     return json({ ok: true }, 200, { 'set-cookie': cookie('ssid', token, 7 * 86400) });
@@ -702,7 +741,10 @@ async function route(request, env, url) {
 
   if (p === '/api/staff/me' && m === 'GET') {
     const s = await sessionUser(request, env, 'staff');
-    if (s && s.merchant_id) s.merchant = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(s.merchant_id).first();
+    if (s && s.merchant_id && s.merchant_ids?.length) {
+      s.merchant = await env.DB.prepare('SELECT * FROM merchants WHERE id = ?').bind(s.merchant_id).first();
+      s.merchants = (await env.DB.prepare(`SELECT id, name FROM merchants WHERE id IN (${s.merchant_ids.map(() => '?').join(',')})`).bind(...s.merchant_ids).all()).results;
+    }
     return json({ staff: s });
   }
 
@@ -721,8 +763,8 @@ async function route(request, env, url) {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
     const where = [];
     const args = [];
-    if (s.role === 'merchant') { where.push('o.merchant_id = ?'); args.push(s.merchant_id); }
-    else if (url.searchParams.get('merchant_id')) { where.push('o.merchant_id = ?'); args.push(int(url.searchParams.get('merchant_id'))); }
+    { const sc = shopScope(s, 'o.merchant_id'); if (sc) { where.push(sc.sql); args.push(...sc.args); } }
+    if (url.searchParams.get('merchant_id') && (s.role === 'admin' || canActOnMerchant(s, int(url.searchParams.get('merchant_id'))))) { where.push('o.merchant_id = ?'); args.push(int(url.searchParams.get('merchant_id'))); }
     const status = url.searchParams.get('status');
     if (status === 'open') where.push(`o.status NOT IN ('delivered','completed','cancelled')`);
     else if (ORDER_STATUSES.includes(status)) { where.push('o.status = ?'); args.push(status); }
@@ -834,14 +876,14 @@ async function route(request, env, url) {
   if (p === '/api/staff/products' && m === 'GET') {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
     const { merchants, products } = await loadCatalog(env, true);
-    const visible = s.role === 'admin' ? products : products.filter((x) => x.merchant_ids.includes(s.merchant_id));
+    const visible = s.role === 'admin' ? products : products.filter((x) => x.merchant_ids.some((id) => s.merchant_ids.includes(id)));
     return json({ merchants, products: visible });
   }
 
   if (p === '/api/staff/products' && m === 'POST') {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
     const b = await body(request);
-    const merchantId = s.role === 'admin' ? int(b.merchant_id) : s.merchant_id;
+    const merchantId = s.role === 'admin' || canActOnMerchant(s, int(b.merchant_id)) ? int(b.merchant_id) || s.merchant_id : s.merchant_id;
     if (!merchantId) fail(400, 'Choose a store');
     const name = str(b.name, 120);
     const price = Number(b.price);
@@ -948,35 +990,72 @@ async function route(request, env, url) {
   }
 
   // ---------- staff: accounts (admin only)
+  // Staff accounts. Admins manage shop staff and assistants; only a super admin (is_owner) can add, change or
+  // remove admin and super admin accounts.
   if (p === '/api/staff/users' && m === 'GET') {
     await requireStaff(request, env, ['admin']);
     const rows = (await env.DB.prepare(
-      `SELECT s.id, s.username, s.name, s.role, s.merchant_id, m.name AS merchant_name FROM staff s
-       LEFT JOIN merchants m ON m.id = s.merchant_id ORDER BY s.role, s.username`).all()).results;
+      `SELECT s.id, s.username, s.name, s.role, s.is_owner, s.merchant_id, s.must_change, m.name AS merchant_name FROM staff s
+       LEFT JOIN merchants m ON m.id = s.merchant_id ORDER BY s.is_owner DESC, s.role, s.username`).all()).results;
+    const extra = (await env.DB.prepare('SELECT staff_id, merchant_id FROM staff_shops').all()).results;
+    for (const r of rows) {
+      r.merchant_ids = r.merchant_id ? [r.merchant_id, ...extra.filter((e) => e.staff_id === r.id && e.merchant_id !== r.merchant_id).map((e) => e.merchant_id)] : [];
+    }
     return json({ users: rows });
   }
 
   if (p === '/api/staff/users' && m === 'POST') {
-    await requireStaff(request, env, ['admin']);
+    const me = await requireStaff(request, env, ['admin']);
     const b = await body(request);
-    const role = ['admin', 'merchant', 'assistant'].includes(b.role) ? b.role : fail(400, 'Invalid role');
-    const username = str(b.username, 40).toLowerCase();
-    if (!/^[a-z0-9._-]{3,40}$/.test(username)) fail(400, 'Username: 3–40 letters, numbers, dot, dash');
-    const merchantId = role === 'merchant' ? int(b.merchant_id) : null;
-    if (role === 'merchant' && !merchantId) fail(400, 'Choose the branch for this account');
+    const acct = readStaffAccount(b, me);
+    const username = cleanUsername(b.username);
+    if (!USERNAME_RE.test(username)) fail(400, 'Username: 3–80 characters (letters, numbers, spaces, . _ - @ +)');
     checkPassword(b.password);
     if (await env.DB.prepare('SELECT id FROM staff WHERE username = ?').bind(username).first()) fail(409, 'Username taken');
-    await env.DB.prepare('INSERT INTO staff (username, name, role, merchant_id, password_hash) VALUES (?,?,?,?,?)')
-      .bind(username, str(b.name, 80) || username, role, merchantId, await hashPassword(b.password)).run();
+    const merchants = await validShopIds(env, acct);
+    const row = await env.DB.prepare('INSERT INTO staff (username, name, role, merchant_id, password_hash, is_owner) VALUES (?,?,?,?,?,?) RETURNING id')
+      .bind(username, str(b.name, 80) || username, acct.role, merchants[0] ?? null, await hashPassword(b.password), acct.is_owner).first();
+    await setExtraShops(env, row.id, merchants);
+    return json({ ok: true, id: row.id });
+  }
+
+  if ((match = p.match(/^\/api\/staff\/users\/(\d+)$/)) && m === 'PUT') {
+    const me = await requireStaff(request, env, ['admin']);
+    const target = await env.DB.prepare('SELECT * FROM staff WHERE id = ?').bind(int(match[1])).first();
+    if (!target) fail(404, 'Account not found');
+    if ((target.role === 'admin' || target.is_owner) && !me.is_owner && target.id !== me.id) fail(403, 'Only a super admin can change admin accounts');
+    const b = await body(request);
+    const acct = target.id === me.id ? { role: target.role, is_owner: target.is_owner, merchant_ids: [] } : readStaffAccount({ ...target, ...b, role: b.role ?? (target.is_owner ? 'owner' : target.role) }, me);
+    if (target.is_owner && !acct.is_owner) {
+      const owners = await env.DB.prepare('SELECT COUNT(*) AS n FROM staff WHERE is_owner = 1').first();
+      if (owners.n <= 1) fail(400, 'Keep at least one super admin');
+    }
+    const merchants = target.id === me.id ? (target.merchant_id ? [target.merchant_id] : []) : await validShopIds(env, acct);
+    const name = str(b.name, 80) || target.name;
+    await env.DB.prepare('UPDATE staff SET name = ?, role = ?, is_owner = ?, merchant_id = ? WHERE id = ?')
+      .bind(name, acct.role, acct.is_owner, merchants[0] ?? null, target.id).run();
+    if (target.id !== me.id) await setExtraShops(env, target.id, merchants);
+    if (b.password) {
+      checkPassword(b.password);
+      // a reset password is temporary: the person is asked to choose their own on next login
+      await env.DB.prepare('UPDATE staff SET password_hash = ?, must_change = 1 WHERE id = ?').bind(await hashPassword(b.password), target.id).run();
+      if (target.id !== me.id) await env.DB.prepare(`DELETE FROM sessions WHERE kind = 'staff' AND user_id = ?`).bind(target.id).run();
+    }
     return json({ ok: true });
   }
 
   if ((match = p.match(/^\/api\/staff\/users\/(\d+)$/)) && m === 'DELETE') {
     const s = await requireStaff(request, env, ['admin']);
     if (int(match[1]) === s.id) fail(400, 'You cannot remove your own account');
+    const target = await env.DB.prepare('SELECT * FROM staff WHERE id = ?').bind(int(match[1])).first();
+    if (!target) fail(404, 'Account not found');
+    if ((target.role === 'admin' || target.is_owner) && !s.is_owner) fail(403, 'Only a super admin can remove admin accounts');
     await env.DB.batch([
-      env.DB.prepare(`DELETE FROM sessions WHERE kind = 'staff' AND user_id = ?`).bind(int(match[1])),
-      env.DB.prepare('DELETE FROM staff WHERE id = ?').bind(int(match[1])),
+      env.DB.prepare(`DELETE FROM sessions WHERE kind = 'staff' AND user_id = ?`).bind(target.id),
+      env.DB.prepare('DELETE FROM staff_shops WHERE staff_id = ?').bind(target.id),
+      env.DB.prepare('UPDATE orders SET placed_by_staff = NULL WHERE placed_by_staff = ?').bind(target.id),
+      env.DB.prepare('UPDATE messages SET staff_id = NULL WHERE staff_id = ?').bind(target.id),
+      env.DB.prepare('DELETE FROM staff WHERE id = ?').bind(target.id),
     ]);
     return json({ ok: true });
   }
@@ -986,7 +1065,7 @@ async function route(request, env, url) {
     const s = await requireStaff(request, env);
     let filter = '';
     const args = [];
-    if (s.role === 'merchant') { filter = 'WHERE msg.merchant_id = ?'; args.push(s.merchant_id); }
+    if (s.role === 'merchant') { const sc = shopScope(s, 'msg.merchant_id'); filter = 'WHERE ' + sc.sql; args.push(...sc.args); }
     else if (s.role === 'assistant') filter = 'WHERE msg.merchant_id IS NULL';
     const rows = (await env.DB.prepare(
       `SELECT msg.customer_id, msg.merchant_id, c.name AS customer_name, c.mobile, c.email, mer.name AS merchant_name,
@@ -1003,7 +1082,7 @@ async function route(request, env, url) {
     const customerId = int(match[1]);
     const merchantId = match[2] === 'assistant' ? null : int(match[2]);
     if (merchantId === null && s.role === 'merchant') fail(403, 'Shop assistant inbox only');
-    if (merchantId !== null && s.role === 'merchant' && s.merchant_id !== merchantId) fail(403, 'Not your store');
+    if (merchantId !== null && s.role === 'merchant' && !canActOnMerchant(s, merchantId)) fail(403, 'Not your store');
     if (merchantId !== null && s.role === 'assistant') fail(403, 'Store inboxes are for store staff');
     if (m === 'POST') {
       const b = await body(request);
@@ -1028,7 +1107,7 @@ async function route(request, env, url) {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
     const args = [];
     let filter = '';
-    if (s.role === 'merchant') { filter = 'WHERE r.merchant_id = ?'; args.push(s.merchant_id); }
+    if (s.role === 'merchant') { const sc = shopScope(s, 'r.merchant_id'); filter = 'WHERE ' + sc.sql; args.push(...sc.args); }
     const rows = (await env.DB.prepare(
       `SELECT r.*, c.name AS customer_name, c.mobile, c.email FROM reservations r JOIN customers c ON c.id = r.customer_id
        ${filter} ORDER BY r.event_date, r.event_time LIMIT 300`).bind(...args).all()).results;
@@ -1048,10 +1127,11 @@ async function route(request, env, url) {
   // ---------- staff: newest order id (for alerts)
   if (p === '/api/staff/latest' && m === 'GET') {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
-    const row = await env.DB.prepare(`SELECT MAX(id) AS id, SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending FROM orders ${s.role === 'merchant' ? 'WHERE merchant_id = ?' : ''}`)
-      .bind(...(s.role === 'merchant' ? [s.merchant_id] : [])).first();
-    const res = await env.DB.prepare(`SELECT COUNT(*) AS n FROM reservations WHERE status = 'pending' ${s.role === 'merchant' ? 'AND merchant_id = ?' : ''}`)
-      .bind(...(s.role === 'merchant' ? [s.merchant_id] : [])).first();
+    const sc = shopScope(s, 'merchant_id');
+    const row = await env.DB.prepare(`SELECT MAX(id) AS id, SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending FROM orders ${sc ? 'WHERE ' + sc.sql : ''}`)
+      .bind(...(sc ? sc.args : [])).first();
+    const res = await env.DB.prepare(`SELECT COUNT(*) AS n FROM reservations WHERE status = 'pending' ${sc ? 'AND ' + sc.sql : ''}`)
+      .bind(...(sc ? sc.args : [])).first();
     return json({ latest_id: row.id || 0, pending: row.pending || 0, pending_reservations: res.n || 0 });
   }
 
@@ -1063,8 +1143,8 @@ async function route(request, env, url) {
     const to = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('to') || '') ? url.searchParams.get('to') : today;
     const where = [`o.status <> 'cancelled'`, `date(o.created_at, '+8 hours') BETWEEN ? AND ?`];
     const args = [from, to];
-    if (s.role === 'merchant') { where.push('o.merchant_id = ?'); args.push(s.merchant_id); }
-    else if (int(url.searchParams.get('merchant_id'))) { where.push('o.merchant_id = ?'); args.push(int(url.searchParams.get('merchant_id'))); }
+    { const sc = shopScope(s, 'o.merchant_id'); if (sc) { where.push(sc.sql); args.push(...sc.args); } }
+    if (int(url.searchParams.get('merchant_id')) && canActOnMerchant(s, int(url.searchParams.get('merchant_id')))) { where.push('o.merchant_id = ?'); args.push(int(url.searchParams.get('merchant_id'))); }
     const W = 'WHERE ' + where.join(' AND ');
     const q = (sql) => env.DB.prepare(sql).bind(...args);
     const [totals, byDay, byShop, topItems, lines, byPay, byFul] = await env.DB.batch([
@@ -1109,8 +1189,9 @@ async function route(request, env, url) {
   // ---------- staff: dashboard counts
   if (p === '/api/staff/summary' && m === 'GET') {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
-    const scope = s.role === 'merchant' ? 'WHERE merchant_id = ?' : '';
-    const args = s.role === 'merchant' ? [s.merchant_id] : [];
+    const sc = shopScope(s, 'merchant_id');
+    const scope = sc ? 'WHERE ' + sc.sql : '';
+    const args = sc ? sc.args : [];
     const row = await env.DB.prepare(
       `SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
               SUM(CASE WHEN status IN ('confirmed','preparing') THEN 1 ELSE 0 END) AS in_progress,

@@ -557,3 +557,4 @@ details > summary { cursor: pointer; }
 .bar span { width: 100%; max-width: 44px; background: var(--brand); border-radius: 8px 8px 3px 3px; }
 .bar small { font-size: 10px; color: var(--ink-muted); }
 #alerts-btn.active { background: var(--leaf-soft); color: var(--leaf); }
+.shop-boxes { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 12px; margin-top: 4px; }

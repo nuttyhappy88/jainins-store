@@ -317,4 +317,48 @@ assert.equal((await worker.fetch(new Request('https://x.test/media/../secret'), 
   assert.equal((await cust('POST', `/api/my/reservations/${id}/cancel`)).ok, true);
   assert.equal((await cust('POST', `/api/my/reservations/${id}/cancel`)).status, 400);
 }
+
+// ---- staff accounts: super admin, admin, multi-shop staff
+{
+  const users = (await admin('GET', '/api/staff/users')).users;
+  assert.equal(users.find((u) => u.username === 'owner').is_owner, 1, 'setup account is super admin');
+  r = await admin('POST', '/api/staff/users', { username: 'Jainins.Store1@gmail.com', role: 'owner', password: 'superpass1' });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal((await admin('POST', '/api/staff/users', { username: 'janica', role: 'admin', password: 'janicapass1' })).ok, true);
+  assert.equal((await admin('POST', '/api/staff/users', { username: 'San Juan', role: 'merchant', merchant_id: 2, password: 'sanjuanpass1' })).ok, true, 'spaces allowed');
+  r = await admin('POST', '/api/staff/users', { username: 'siquijor', role: 'merchant', merchant_ids: [1, 5], password: 'siqpass123' });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const sup = client(), jan = client(), siq = client(), sj = client();
+  assert.equal((await sup('POST', '/api/staff/login', { username: 'jainins.store1@gmail.com', password: 'superpass1' })).ok, true);
+  assert.equal((await jan('POST', '/api/staff/login', { username: 'janica', password: 'janicapass1' })).ok, true);
+  assert.equal((await sj('POST', '/api/staff/login', { username: ' san  juan ', password: 'sanjuanpass1' })).ok, true, 'login is forgiving about case/spaces');
+  assert.equal((await siq('POST', '/api/staff/login', { username: 'Siquijor', password: 'siqpass123' })).ok, true);
+  // admin (not super) can manage shop staff but not admins
+  assert.equal((await jan('POST', '/api/staff/users', { username: 'x-admin', role: 'admin', password: 'xadminpass1' })).status, 403);
+  assert.equal((await jan('POST', '/api/staff/users', { username: 'helper', role: 'assistant', password: 'helperpass1' })).ok, true);
+  const list = (await jan('GET', '/api/staff/users')).users;
+  const supId = list.find((u) => u.username === 'jainins.store1@gmail.com').id;
+  assert.equal((await jan('DELETE', `/api/staff/users/${supId}`)).status, 403);
+  assert.equal((await jan('PUT', `/api/staff/users/${supId}`, { password: 'hackedpass1' })).status, 403);
+  // multi-shop staff sees both shops' orders, nobody else's
+  const me = (await siq('GET', '/api/staff/me')).staff;
+  assert.deepEqual(me.merchant_ids, [1, 5]); assert.equal(me.merchants.length, 2);
+  const all = (await admin('GET', '/api/staff/orders')).orders;
+  const seen = (await siq('GET', '/api/staff/orders')).orders;
+  assert.ok(seen.length > 0 && seen.every((o) => [1, 5].includes(o.merchant_id)));
+  assert.equal(seen.length, all.filter((o) => [1, 5].includes(o.merchant_id)).length);
+  const bistroOrder = seen.find((o) => o.merchant_id === 5);
+  if (bistroOrder) assert.equal((await siq('GET', `/api/staff/orders/${bistroOrder.id}`)).order.merchant_id, 5);
+  assert.ok((await siq('GET', '/api/staff/reservations')).reservations.every((x) => x.merchant_id === 5));
+  const sjOrder = all.find((o) => o.merchant_id === 2);
+  assert.equal((await siq('GET', `/api/staff/orders/${sjOrder.id}`)).status, 404);
+  // reset password → temporary, must change; super admin can't be demoted if last... (two exist here)
+  const siqId = list.find((u) => u.username === 'siquijor').id;
+  assert.equal((await jan('PUT', `/api/staff/users/${siqId}`, { password: 'newtemp1234', role: 'merchant', merchant_ids: [1, 5] })).ok, true);
+  assert.equal((await siq('GET', '/api/staff/me')).staff, null, 'old session ended after reset');
+  const ownerId = list.find((u) => u.username === 'owner').id;
+  assert.equal((await sup('PUT', `/api/staff/users/${ownerId}`, { role: 'admin' })).ok, true, 'one of two super admins can be demoted');
+  const supSelfDemote = await admin('PUT', `/api/staff/users/${supId}`, { role: 'admin' });
+  assert.equal(supSelfDemote.status, 403, 'owner was demoted, so can no longer change admins');
+}
 console.log('ALL TESTS PASSED');

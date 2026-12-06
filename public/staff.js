@@ -2,6 +2,8 @@ import { $, $$, esc, peso, when, pill, statusPill, statusText, label, api, toast
 
 const S = { me: null, merchants: [], orderFilter: 'open', merchantFilter: '', q: '' };
 const isAdmin = () => S.me?.role === 'admin';
+const myShops = () => isAdmin() ? S.merchants : S.merchants.filter((m) => (S.me?.merchant_ids || []).includes(m.id));
+const multiShop = () => !isAdmin() && (S.me?.merchant_ids || []).length > 1;
 const merchantName = (id) => S.merchants.find((m) => m.id === id)?.name || '—';
 // Shrinks a photo in the browser (max 1200px, WebP) and uploads it; returns the photo's link
 async function uploadPhoto(file) {
@@ -91,7 +93,7 @@ async function boot() {
   S.me = (await api('/api/staff/me')).staff;
   if (!S.me) return renderLogin();
   S.merchants = (await api('/api/catalog')).merchants;
-  $('#who').textContent = `${S.me.name} · ${S.me.role === 'merchant' ? S.me.merchant?.name : label(S.me.role)}`;
+  $('#who').textContent = `${S.me.name} · ${S.me.role === 'merchant' ? (S.me.merchants || []).map((m) => m.name.replace("Jainin's ", '')).join(' + ') : S.me.is_owner ? 'super admin' : label(S.me.role)}`;
   $('#staff-nav').classList.remove('hidden');
   $$('[data-role]').forEach((a) => a.classList.toggle('hidden', !a.dataset.role.split(' ').includes(S.me.role)));
   $('#logout').onclick = async () => { await api('/api/staff/logout', { method: 'POST' }); location.reload(); };
@@ -176,16 +178,16 @@ async function renderOrders(view) {
     <div class="row between" style="margin-bottom:.75rem">
       <div class="chips">${filters.map(([k, t]) => `<button class="chip ${S.orderFilter === k ? 'on' : ''}" data-f="${k}">${t}</button>`).join('')}</div>
       <div class="row">
-        ${isAdmin() ? `<select id="mf" style="width:auto"><option value="">All branches</option>${S.merchants.map((m) => `<option value="${m.id}" ${String(m.id) === S.merchantFilter ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
+        ${isAdmin() || multiShop() ? `<select id="mf" style="width:auto"><option value="">${isAdmin() ? 'All branches' : 'All my shops'}</option>${myShops().map((m) => `<option value="${m.id}" ${String(m.id) === S.merchantFilter ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
         <input id="q" placeholder="Search code / name" value="${esc(S.q)}" style="width:180px">
         <button class="btn ghost small" id="refresh">Refresh</button>
       </div>
     </div>
     <div class="card" style="padding:0;overflow-x:auto"><table>
-      <thead><tr><th>Order</th>${isAdmin() ? '<th>Branch</th>' : ''}<th>Customer</th><th>Type</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead>
+      <thead><tr><th>Order</th>${isAdmin() || multiShop() ? '<th>Branch</th>' : ''}<th>Customer</th><th>Type</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead>
       <tbody>${orders.map((o) => `<tr class="click" data-id="${o.id}">
         <td><b>${esc(o.code)}</b><div class="muted small">${when(o.created_at)}</div></td>
-        ${isAdmin() ? `<td class="small">${esc(o.merchant_name)}</td>` : ''}
+        ${isAdmin() || multiShop() ? `<td class="small">${esc(o.merchant_name)}</td>` : ''}
         <td>${esc(o.customer_name)}<div class="muted small">${esc(o.customer_contact)}</div></td>
         <td class="small">${esc(o.fulfillment)}${o.schedule_at ? `<div class="muted">${esc(o.schedule_at.replace('T', ' '))}</div>` : ''}</td>
         <td class="price">${peso(o.total)}</td>
@@ -332,8 +334,8 @@ async function renderNewOrder(view) {
 // ---------------------------------------------------------------- products
 async function renderProducts(view) {
   const { products } = await api('/api/staff/products');
-  const mine = (p) => isAdmin() || p.merchant_id === S.me.merchant_id;
-  if (!isAdmin()) S.menuShop = S.me.merchant_id;
+  const mine = (p) => isAdmin() || S.me.merchant_ids.includes(p.merchant_id);
+  if (!isAdmin() && !S.me.merchant_ids.includes(Number(S.menuShop))) S.menuShop = S.me.merchant_id;
   S.menuShop = S.menuShop ?? '';
   S.menuCat = S.menuCat ?? '';
   S.menuQ = S.menuQ ?? '';
@@ -350,7 +352,7 @@ async function renderProducts(view) {
     const q = S.menuQ.toLowerCase();
     return products.filter((p) => (!S.menuCat || (p.category || 'Other') === S.menuCat)
       && (!q || `${p.name} ${p.category || ''} ${p.subcategory || ''}`.toLowerCase().includes(q))
-      && (isAdmin() || p.merchant_ids.includes(S.me.merchant_id)));
+      && (isAdmin() || p.merchant_ids.some((id) => S.me.merchant_ids.includes(id))));
   };
 
   view.innerHTML = `
@@ -360,7 +362,7 @@ async function renderProducts(view) {
       : 'Switch items off when they run out at your shop and back on when they\'re ready. Only the shop that owns an item can change its price or photo.'}</p>
     <div id="form-slot"></div>
     <div class="row" style="margin-bottom:.75rem">
-      ${isAdmin() ? `<select id="f-shop" style="width:auto"><option value="">All shops (no switches)</option>${S.merchants.map((m) => `<option value="${m.id}" ${m.id === shop ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
+      ${isAdmin() || multiShop() ? `<select id="f-shop" style="width:auto">${isAdmin() ? '<option value="">All shops (no switches)</option>' : ''}${myShops().map((m) => `<option value="${m.id}" ${m.id === shop ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
       <select id="f-cat" style="width:auto"><option value="">All categories</option>${cats.map((c) => `<option ${c === S.menuCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
       <input id="f-q" placeholder="Search items" value="${esc(S.menuQ)}" style="width:220px">
     </div>
@@ -446,7 +448,7 @@ async function renderProducts(view) {
         <div><label>Category</label><input name="category" list="cat-list" value="${esc(p.category || '')}"><datalist id="cat-list">${cats.map((c) => `<option value="${esc(c)}">`).join('')}</datalist></div>
         <div><label>Sub-section <span class="muted small">(optional, e.g. Rice Bowls)</span></label><input name="subcategory" value="${esc(p.subcategory || '')}"></div>
         <div><label>Tag</label><select name="badge"><option value="">None</option>${['Best seller', 'New', "Chef's pick"].map((t) => `<option ${t === p.badge ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
-        ${isAdmin() && !p.id ? `<div><label>Owner shop</label><select name="merchant_id">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>` : '<div></div>'}
+        ${(isAdmin() || multiShop()) && !p.id ? `<div><label>Owner shop</label><select name="merchant_id">${myShops().map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>` : '<div></div>'}
       </div>
       <div><label>Description</label><textarea name="description" rows="2">${esc(p.description || '')}</textarea></div>
       ${photoField('image_url', 'Photo', p.image_url)}
@@ -546,23 +548,60 @@ async function renderReservations(view) {
 // ---------------------------------------------------------------- staff accounts
 async function renderUsers(view) {
   const { users } = await api('/api/staff/users');
+  const owner = !!S.me.is_owner;
+  const roleOf = (u) => u.is_owner ? 'owner' : u.role;
+  const ROLE = { owner: 'Super admin', admin: 'Administrator', merchant: 'Shop staff', assistant: 'Shop assistant' };
+  const canEdit = (u) => u.id === S.me.id || owner || (u.role !== 'admin' && !u.is_owner);
+  const shopName = (id) => (S.merchants.find((m) => m.id === id)?.name || '').replace("Jainin's ", '');
+  const roleOptions = (sel) => Object.entries(ROLE).filter(([k]) => owner || !['owner', 'admin'].includes(k))
+    .map(([k, t]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${t}</option>`).join('');
+  const shopBoxes = (ids, name) => `<div class="shop-boxes">${S.merchants.map((m) => `<label class="small" style="font-weight:400;display:flex;gap:.4rem;align-items:center">
+      <input type="checkbox" name="${name}" value="${m.id}" ${ids.includes(m.id) ? 'checked' : ''} style="width:auto"> ${esc(m.name)}</label>`).join('')}</div>`;
   view.innerHTML = `<h1>Staff accounts</h1>
-    <div class="grid wide">
-      <div class="card" style="padding:0"><table><thead><tr><th>User</th><th>Role</th><th>Branch</th><th></th></tr></thead>
-        <tbody>${users.map((u) => `<tr><td><b>${esc(u.username)}</b><div class="muted small">${esc(u.name)}</div></td><td>${esc(u.role)}</td>
-          <td class="small">${esc(u.merchant_name || (u.role === 'admin' ? 'All' : '—'))}</td>
-          <td>${u.id !== S.me.id ? `<button class="btn ghost small" data-del="${u.id}">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table></div>
-      <form class="card" id="nu"><h3>Add account</h3>
-        <div class="field"><label>Role</label><select name="role" id="role">
-          <option value="merchant">Branch staff (one store only)</option><option value="assistant">Shop assistant (customer messages)</option><option value="admin">Admin (all stores)</option></select></div>
-        <div class="field" id="br"><label>Branch</label><select name="merchant_id">${S.merchants.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></div>
-        <div class="field"><label>Name</label><input name="name"></div>
-        <div class="field"><label>Username</label><input name="username" required></div>
-        <div class="field"><label>Temporary password (8+)</label><input name="password" minlength="8" required></div>
-        <button class="btn" type="submit">Create</button></form>
+    <p class="muted small" style="margin:.25rem 0 1rem"><b>Super admin</b>: everything, including admin accounts. <b>Administrator</b>: all shops and orders; can add shop staff. <b>Shop staff</b>: only the shops ticked. <b>Shop assistant</b>: customer messages to the assistant.</p>
+    <div class="grid wide" style="align-items:start">
+      <div class="card" style="padding:0"><table><thead><tr><th>User</th><th>Access</th><th></th></tr></thead>
+        <tbody>${users.map((u) => `<tr><td><b>${esc(u.username)}</b><div class="muted small">${esc(u.name)}${u.must_change ? ' · temporary password' : ''}</div></td>
+          <td class="small"><b>${ROLE[roleOf(u)]}</b><div class="muted">${u.role === 'merchant' ? u.merchant_ids.map(shopName).map(esc).join(' + ') : u.role === 'assistant' ? 'Assistant inbox' : 'All shops'}</div></td>
+          <td style="white-space:nowrap">${canEdit(u) && u.id !== S.me.id ? `<button class="btn ghost small" data-edit-user="${u.id}">Edit</button> <button class="btn ghost small" data-del="${u.id}">Remove</button>` : u.id === S.me.id ? '<span class="muted small">You</span>' : ''}</td></tr>
+          <tr class="hidden" id="eu-${u.id}"><td colspan="3"><form class="stack" data-user-form="${u.id}" style="padding:.5rem 0">
+            <div class="two"><div><label>Name</label><input name="name" value="${esc(u.name)}"></div>
+              <div><label>Access</label><select name="role" data-role-sel>${roleOptions(roleOf(u))}</select></div></div>
+            <div data-shops ${u.role === 'merchant' ? '' : 'class="hidden"'}><label>Shops</label>${shopBoxes(u.merchant_ids, 'merchant_ids')}</div>
+            <div><label>New temporary password <span class="muted small">(leave blank to keep)</span></label><input name="password" minlength="8" autocomplete="new-password"></div>
+            <div class="row"><button class="btn small" type="submit">Save</button></div></form></td></tr>`).join('')}</tbody></table></div>
+      <form class="card stack" id="nu"><h3>Add account</h3>
+        <div><label>Access</label><select name="role" data-role-sel>${roleOptions('merchant')}</select></div>
+        <div data-shops><label>Shops <span class="muted small">(tick more than one if one login runs several shops)</span></label>${shopBoxes([], 'merchant_ids')}</div>
+        <div><label>Name</label><input name="name" placeholder="e.g. Siquijor staff"></div>
+        <div><label>Username <span class="muted small">(or email)</span></label><input name="username" required autocapitalize="none" autocomplete="off"></div>
+        <div><label>Temporary password (8+)</label><input name="password" minlength="8" required autocomplete="new-password">
+          <p class="muted small" style="margin-top:4px">They'll be asked to choose their own password the first time they log in.</p></div>
+        <button class="btn" type="submit">Create account</button></form>
     </div>`;
-  $('#role').onchange = (e) => $('#br').classList.toggle('hidden', e.target.value !== 'merchant');
-  onSubmit($('#nu'), async (d) => { await api('/api/staff/users', { body: { ...d, merchant_id: Number(d.merchant_id) } }); toast('Account created'); renderUsers(view); });
+  const wire = (form) => {
+    const sel = form.querySelector('[data-role-sel]');
+    const box = form.querySelector('[data-shops]');
+    sel.onchange = () => box.classList.toggle('hidden', sel.value !== 'merchant');
+  };
+  const collect = (form) => {
+    const fd = new FormData(form);
+    return { name: fd.get('name'), role: fd.get('role'), username: fd.get('username') || undefined, password: fd.get('password') || undefined,
+      merchant_ids: fd.getAll('merchant_ids').map(Number) };
+  };
+  const nu = $('#nu'); wire(nu);
+  nu.onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('/api/staff/users', { body: collect(nu) }); toast('Account created'); renderUsers(view); } catch (err) { toast(err.message, true); }
+  };
+  $$('[data-user-form]', view).forEach((f) => {
+    wire(f);
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api(`/api/staff/users/${f.dataset.userForm}`, { method: 'PUT', body: collect(f) }); toast('Account updated'); renderUsers(view); } catch (err) { toast(err.message, true); }
+    };
+  });
+  $$('[data-edit-user]', view).forEach((b) => b.onclick = () => $(`#eu-${b.dataset.editUser}`).classList.toggle('hidden'));
   $$('[data-del]', view).forEach((b) => b.onclick = async () => {
     if (!confirm('Remove this staff account?')) return;
     try { await api(`/api/staff/users/${b.dataset.del}`, { method: 'DELETE' }); renderUsers(view); } catch (e) { toast(e.message, true); }
@@ -583,7 +622,7 @@ async function renderReports(view) {
       <div class="row">
         ${[['Today', 0, 0], ['7 days', 6, 0], ['30 days', 29, 0]].map(([t, a]) => `<button class="chip ${S.rep.from === back(a) && S.rep.to === today ? 'on' : ''}" data-range="${a}">${t}</button>`).join('')}
         <input type="date" id="r-from" value="${S.rep.from}" style="width:auto"> – <input type="date" id="r-to" value="${S.rep.to}" style="width:auto">
-        ${isAdmin() ? `<select id="r-shop" style="width:auto"><option value="">All shops</option>${S.merchants.map((m) => `<option value="${m.id}" ${String(m.id) === S.rep.shop ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
+        ${isAdmin() || multiShop() ? `<select id="r-shop" style="width:auto"><option value="">${isAdmin() ? 'All shops' : 'All my shops'}</option>${myShops().map((m) => `<option value="${m.id}" ${String(m.id) === S.rep.shop ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
       </div></div>
     <p class="muted small" style="margin:.25rem 0 1rem">${esc(r.from)} to ${esc(r.to)} · cancelled orders not counted · "collected" counts verified payments and delivered orders.</p>
     <div class="stats" style="margin-bottom:1rem">
@@ -612,7 +651,7 @@ async function renderReports(view) {
 // ---------------------------------------------------------------- settings
 async function renderSettings(view) {
   S.merchants = (await api('/api/catalog')).merchants;
-  const editable = isAdmin() ? S.merchants : S.merchants.filter((m) => m.id === S.me.merchant_id);
+  const editable = myShops();
   view.innerHTML = `<h1>Settings</h1>
     <div class="grid wide">
       ${editable.map((m) => `<form class="card" data-m="${m.id}"><h3>${esc(m.name)}</h3>

@@ -8,6 +8,7 @@ DROP TABLE IF EXISTS order_items;
 DROP TABLE IF EXISTS orders;
 DROP TABLE IF EXISTS checkouts;
 DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS staff_shops;
 DROP TABLE IF EXISTS staff;
 DROP TABLE IF EXISTS customers;
 DROP TABLE IF EXISTS product_hidden;
@@ -92,7 +93,15 @@ CREATE TABLE staff (
   merchant_id   INTEGER REFERENCES merchants(id),
   password_hash TEXT NOT NULL,
   must_change   INTEGER NOT NULL DEFAULT 1,
-  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  is_owner      INTEGER NOT NULL DEFAULT 0      -- super admin: manages admin accounts
+);
+
+-- extra shops for a shop staff account (main shop is staff.merchant_id)
+CREATE TABLE staff_shops (
+  staff_id    INTEGER NOT NULL REFERENCES staff(id),
+  merchant_id INTEGER NOT NULL REFERENCES merchants(id),
+  PRIMARY KEY (staff_id, merchant_id)
 );
 
 CREATE TABLE sessions (
