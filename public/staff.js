@@ -1,4 +1,5 @@
 import { $, $$, esc, peso, when, pill, statusPill, statusText, label, api, toast, onSubmit, printChecklist } from './common.js';
+import { icon } from './icons.js';
 
 const S = { me: null, merchants: [], orderFilter: 'open', merchantFilter: '', q: '' };
 const isAdmin = () => S.me?.role === 'admin';
@@ -132,7 +133,7 @@ function render() {
     '': () => (S.me.role === 'assistant' ? renderInbox(view) : renderOrders(view)),
     order: () => renderOrder(view, a), new: () => renderNewOrder(view), products: () => renderProducts(view),
     inbox: () => renderInbox(view, a, b), reservations: () => renderReservations(view),
-    users: () => renderUsers(view), settings: () => renderSettings(view), reports: () => renderReports(view),
+    users: () => renderUsers(view), settings: () => renderSettings(view, a), reports: () => renderReports(view),
   }[page || ''];
   Promise.resolve(run ? run() : renderOrders(view)).catch((e) => { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; });
 }
@@ -740,79 +741,162 @@ async function renderReports(view) {
 }
 
 // ---------------------------------------------------------------- settings
-async function renderSettings(view) {
+// Settings: a sidebar of sections (Payments, each shop, My password) and one panel at a time. Desktop-first.
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const PAY_TYPES_UI = [['gcash', 'GCash', 'Number with a copy button'], ['qrph', 'QR Ph', 'Maya, any bank or e-wallet scans the QR'],
+  ['bank', 'Bank transfer', 'Needs bank account details'], ['cod', 'Cash on delivery', 'Delivery orders only'], ['pay_at_branch', 'Pay at the branch', 'Pick-up orders only']];
+async function renderSettings(view, tab) {
   S.merchants = (await api('/api/catalog')).merchants;
-  const editable = myShops();
+  const shops = myShops();
   const pay = isAdmin() ? (await api('/api/staff/payments')).payments : null;
-  const PT = [['gcash', 'GCash', 'Number + copy button'], ['qrph', 'QR Ph', 'Maya, any bank or e-wallet scans the QR'], ['bank', 'Bank transfer', 'Needs account details below'],
-    ['cod', 'Cash on delivery', 'Delivery orders only'], ['pay_at_branch', 'Pay at the branch', 'Pick-up orders']];
-  view.innerHTML = `<h1>Settings</h1>
-    ${pay ? `<form class="card" id="payset" style="margin:.5rem 0 1rem;max-width:980px"><div class="row between"><h3>Payments · all shops</h3><span class="muted small">One account receives payments for every Jainin's shop.</span></div>
-      <div class="grid wide" style="margin-top:.5rem;align-items:start">
-        <div><label>Payment options customers can choose</label>
-          ${PT.map(([k, t, hint]) => `<div class="pay-toggle"><label style="font-weight:600;display:flex;gap:.5rem;align-items:center"><input type="checkbox" name="en_${k}" ${pay.enabled[k] ? 'checked' : ''}> ${t}</label><span class="muted small">${hint}</span></div>`).join('')}</div>
-        <div class="stack">
-          <div class="two"><div><label>GCash number</label><input name="gcash_number" inputmode="tel" maxlength="30" value="${esc(pay.gcash_number)}" placeholder="09xx-xxx-xxxx"></div>
-            <div><label>GCash account name</label><input name="gcash_name" maxlength="80" value="${esc(pay.gcash_name)}"></div></div>
-          <div class="row" style="align-items:flex-start;flex-wrap:nowrap">
-            <div style="flex:1">${photoField('qr_url', 'QR Ph code', pay.qr_url)}
-              <label style="margin-top:.4rem">Name on the QR</label><input name="qr_name" maxlength="80" value="${esc(pay.qr_name)}"></div></div>
-          <div><label>Bank account details</label><textarea name="bank_info" rows="2" placeholder="BPI 1234-5678-90 · Jainin's Cafe">${esc(pay.bank_info)}</textarea></div>
-        </div></div>
-      <button class="btn" type="submit">Save payment settings</button></form>` : ''}
-    <div class="grid wide">
-      ${editable.map((m) => `<form class="card" data-m="${m.id}"><h3>${esc(m.name)}</h3>
-        <label style="font-weight:400"><input type="checkbox" name="is_open" ${m.is_open ? 'checked' : ''} style="width:auto"> Accepting online orders</label>
-        <div class="field" style="margin-top:.5rem"><label>Tagline <span class="muted small">(shown under the store name)</span></label><input name="tagline" maxlength="140" value="${esc(m.tagline || '')}"></div>
-        <div class="field"><label>Address</label><input name="address" maxlength="200" value="${esc(m.address || '')}"></div>
-        <div class="field"><label>Opening hours <span class="muted small">(orders are only accepted in these hours; customers can pre-order for later)</span></label>
-          <label style="font-weight:400"><input type="checkbox" name="hours_on" ${m.hours_week ? 'checked' : ''}> Use opening hours</label>
-          <div class="hours-grid" ${m.hours_week ? '' : 'hidden'}>${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((dn, i) => {
-            const h = m.hours_week?.[i];
-            return `<div class="row" style="gap:.5rem;margin:.2rem 0"><label style="font-weight:400;margin:0;width:70px"><input type="checkbox" name="open_${i}" ${!m.hours_week || h ? 'checked' : ''}> ${dn}</label>
-              <input type="time" name="from_${i}" value="${h?.[0] || '07:00'}" style="width:auto;min-height:36px;padding:4px 8px"> – <input type="time" name="to_${i}" value="${h?.[1] || '21:00'}" style="width:auto;min-height:36px;padding:4px 8px"></div>`;
-          }).join('')}</div></div>
-        <div class="field"><label>Hours shown to customers</label><input name="hours" maxlength="120" value="${esc(m.hours || '')}" placeholder="Daily 7:00 AM – 9:00 PM"></div>
-        <div class="stack" style="margin-bottom:.75rem">${photoField('cover_url', 'Cover photo', m.cover_url)}${photoField('logo_url', 'Logo', m.logo_url)}</div>
-        <div class="field"><label>Phone</label><input name="phone" value="${esc(m.phone || '')}"></div>
-        <a class="small" href="/#/store/${m.id}" target="_blank" rel="noopener">See this store as customers do ↗</a>
-        <div class="field"><label>Delivery fee (₱) <span class="muted small">(used when no delivery areas are listed)</span></label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
-        <div class="field"><label>Delivery areas <span class="muted small">(one per line: <code>Area = fee</code>; leave empty to deliver anywhere at the fee above)</span></label>
-          <textarea name="zones" rows="3" placeholder="Poblacion = 40&#10;Larena = 120">${esc((m.delivery_zones || []).map((z) => `${z.area} = ${z.fee}`).join('\n'))}</textarea></div>
-        <button class="btn" type="submit">Save</button></form>`).join('')}
-      ${S.me.role === 'assistant' ? '' : ''}
-      <form class="card" id="pw"><h3>Change my password</h3>
-        <div class="field"><label>Current password</label><input type="password" name="current" required></div>
-        <div class="field"><label>New password (8+)</label><input type="password" name="password" minlength="8" required></div>
-        <button class="btn" type="submit">Change password</button></form>
+  const tabs = [...(pay ? [['payments', 'Payments', 'All shops']] : []), ...shops.map((m) => [`shop-${m.id}`, m.name.replace("Jainin's ", ''), m]), ['account', 'My password', '']];
+  const cur = tabs.find((t) => t[0] === tab) ? tab : tabs[0][0];
+  const short = (m) => m.name.replace("Jainin's ", '').replace(' & Pastries', '').replace(' Flower Shop', '');
+  const shopDot = (m) => `<span class="dot ${m.is_open ? 'on' : 'off'}" title="${m.is_open ? 'Accepting orders' : 'Paused'}"></span>`;
+  view.innerHTML = `
+    <div class="set-head"><h1>Settings</h1><span class="muted small" id="dirty" hidden>Unsaved changes</span></div>
+    <div class="set-layout">
+      <nav class="set-nav" aria-label="Settings sections">
+        ${pay ? `<div class="set-nav-h">General</div><a href="#/settings/payments" class="${cur === 'payments' ? 'on' : ''}">${icon('wallet', 16)} Payments</a>` : ''}
+        <div class="set-nav-h">Shops</div>
+        ${shops.map((m) => `<a href="#/settings/shop-${m.id}" class="${cur === `shop-${m.id}` ? 'on' : ''}">${shopDot(m)}<span>${esc(short(m))}</span>${m.hours_week ? '' : `<span class="set-flag" title="Opening hours are not set, so orders are taken at any time">no hours</span>`}</a>`).join('')}
+        <div class="set-nav-h">Account</div>
+        <a href="#/settings/account" class="${cur === 'account' ? 'on' : ''}">${icon('user', 16)} My password</a>
+      </nav>
+      <section class="set-panel" id="set-panel"></section>
     </div>`;
-  $$('[data-m]', view).forEach((f) => {
-    bindUploads(f);
-    $('input[name=hours_on]', f).onchange = (e) => { $('.hours-grid', f).hidden = !e.target.checked; };
-    onSubmit(f, async (d) => {
-      const hours_week = d.hours_on ? Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [i, d[`open_${i}`] ? [d[`from_${i}`], d[`to_${i}`]] : null])) : null;
-      const delivery_zones = (d.zones || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
-        const m2 = l.match(/^(.*?)\s*=\s*([\d.]+)$/);
-        if (!m2) throw new Error(`Delivery area line needs "Area = fee": ${l}`);
-        return { area: m2[1], fee: Number(m2[2]) };
-      });
-      await api(`/api/staff/merchants/${f.dataset.m}`, { method: 'PUT', body: {
-        is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee), tagline: d.tagline, hours: d.hours, address: d.address,
-        cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, hours_week, delivery_zones } });
-      toast('Saved');
-    });
-  });
-  const ps = $('#payset');
-  if (ps) {
-    bindUploads(ps);
+  const panel = $('#set-panel');
+  const markDirty = (f) => f.addEventListener('input', () => { $('#dirty').hidden = false; S.settingsDirty = true; });
+  S.settingsDirty = false;
+  $$('.set-nav a', view).forEach((a) => a.addEventListener('click', (e) => {
+    if (S.settingsDirty && !confirm('You have unsaved changes. Leave without saving?')) e.preventDefault();
+  }));
+
+  if (cur === 'payments') {
+    panel.innerHTML = `<form id="payset">
+      <div class="set-bar"><div><h2>Payments</h2><p class="muted small">One account receives payments for every Jainin's shop. Customers only see options that are switched on.</p></div>
+        <button class="btn" type="submit">Save payments</button></div>
+      <div class="set-cols">
+        <div class="card"><h3>Payment options</h3>
+          <table class="set-table"><thead><tr><th>On</th><th>Option</th><th>Note</th></tr></thead><tbody>
+          ${PAY_TYPES_UI.map(([k, t, hint]) => `<tr><td style="width:44px"><label class="switch"><input type="checkbox" name="en_${k}" ${pay.enabled[k] ? 'checked' : ''} aria-label="${t}"><span></span></label></td>
+            <td><b>${t}</b></td><td class="muted small">${hint}</td></tr>`).join('')}</tbody></table></div>
+        <div class="card stack"><h3>GCash</h3>
+          <div class="two"><div><label>Number</label><input name="gcash_number" inputmode="tel" maxlength="30" value="${esc(pay.gcash_number)}" placeholder="09xx-xxx-xxxx"></div>
+            <div><label>Account name</label><input name="gcash_name" maxlength="80" value="${esc(pay.gcash_name)}"></div></div>
+          <h3 style="margin-top:.75rem">Bank transfer</h3>
+          <div><label>Account details</label><textarea name="bank_info" rows="3" placeholder="BPI 1234-5678-90 · Jainin's Cafe">${esc(pay.bank_info)}</textarea></div></div>
+        <div class="card stack"><h3>QR Ph</h3>
+          <div class="qr-edit">
+            <div class="qr-preview">${pay.qr_url ? `<img src="${esc(pay.qr_url)}" alt="QR Ph code" data-prev="qr_url">` : `<img alt="" data-prev="qr_url" style="display:none">`}<span>${esc(pay.qr_name || '')}</span></div>
+            <div class="stack" style="flex:1">
+              <div><label>QR image</label><div class="row" style="flex-wrap:nowrap"><input name="qr_url" value="${esc(pay.qr_url || '')}" placeholder="Upload or paste a link">
+                <label class="btn ghost small" style="margin:0;flex:none">Upload<input type="file" accept="image/*" data-up="qr_url" hidden></label></div>
+                <p class="muted small" style="margin-top:4px">Use a sharp, straight-on photo or the image from your Maya/GCash merchant app.</p></div>
+              <div><label>Name on the QR</label><input name="qr_name" maxlength="80" value="${esc(pay.qr_name)}"></div>
+              ${pay.qr_url ? `<a class="small" href="${esc(pay.qr_url)}" target="_blank" rel="noopener">Open full size ↗</a>` : ''}
+            </div></div></div>
+      </div></form>`;
+    const ps = $('#payset'); bindUploads(ps); markDirty(ps);
     onSubmit(ps, async (d) => {
       await api('/api/staff/payments', { method: 'PUT', body: {
-        enabled: Object.fromEntries(PT.map(([k]) => [k, !!d[`en_${k}`]])),
+        enabled: Object.fromEntries(PAY_TYPES_UI.map(([k]) => [k, !!d[`en_${k}`]])),
         gcash_number: d.gcash_number, gcash_name: d.gcash_name, qr_url: d.qr_url, qr_name: d.qr_name, bank_info: d.bank_info } });
-      toast('Payment settings saved'); renderSettings(view);
+      S.settingsDirty = false; toast('Payment settings saved'); renderSettings(view, 'payments');
     });
+    return;
   }
-  onSubmit($('#pw'), async (d, f) => { await api('/api/staff/password', { body: d }); toast('Password changed'); f.reset(); });
+
+  if (cur === 'account') {
+    panel.innerHTML = `<form class="card" id="pw" style="max-width:520px"><h2>My password</h2>
+      <p class="muted small">Logged in as <b>${esc(S.me.username)}</b>.</p>
+      <div class="field"><label>Current password</label><input type="password" name="current" required autocomplete="current-password"></div>
+      <div class="field"><label>New password (8+)</label><input type="password" name="password" minlength="8" required autocomplete="new-password"></div>
+      <button class="btn" type="submit">Change password</button></form>`;
+    onSubmit($('#pw'), async (d, f) => { await api('/api/staff/password', { body: d }); toast('Password changed'); f.reset(); });
+    return;
+  }
+
+  const m = shops.find((x) => `shop-${x.id}` === cur);
+  const zones = m.delivery_zones || [];
+  const zoneRow = (z = { area: '', fee: '' }) => `<tr><td><input name="zone_area" value="${esc(z.area)}" placeholder="e.g. Poblacion"></td>
+    <td style="width:120px"><input name="zone_fee" type="number" min="0" step="1" value="${esc(z.fee)}" placeholder="₱"></td>
+    <td style="width:40px"><button type="button" class="btn ghost small" data-zone-del aria-label="Remove area">✕</button></td></tr>`;
+  panel.innerHTML = `<form id="shopset" data-m="${m.id}">
+    <div class="set-bar">
+      <div class="row" style="gap:12px;flex-wrap:nowrap">${m.logo_url ? `<img src="${esc(m.logo_url)}" alt="" class="set-logo">` : ''}
+        <div><h2>${esc(m.name)}</h2><a class="small" href="/#/store/${m.id}" target="_blank" rel="noopener">See this store as customers do ↗</a></div></div>
+      <div class="row" style="gap:16px;flex-wrap:nowrap">
+        <label class="switch-row"><label class="switch"><input type="checkbox" name="is_open" ${m.is_open ? 'checked' : ''}><span></span></label> Accepting online orders</label>
+        <button class="btn" type="submit">Save ${esc(m.name.replace("Jainin's ", ''))}</button></div></div>
+    <div class="set-cols">
+      <div class="card stack"><h3>Store profile</h3>
+        <div><label>Tagline <span class="muted small">(under the store name)</span></label><input name="tagline" maxlength="140" value="${esc(m.tagline || '')}"></div>
+        <div><label>Address</label><input name="address" maxlength="200" value="${esc(m.address || '')}"></div>
+        <div><label>Hours shown to customers <button type="button" class="linklike small" id="hours-fill">fill from opening hours</button></label><input name="hours" maxlength="120" value="${esc(m.hours || '')}" placeholder="Daily 7:00 AM – 9:00 PM"></div>
+        <div style="max-width:260px"><label>Phone</label><input name="phone" inputmode="tel" value="${esc(m.phone || '')}"></div>
+        <h3 style="margin-top:.5rem">Photos</h3>
+        <div class="photo-pair">
+          <div class="ph cover">${m.cover_url ? `<img src="${esc(m.cover_url)}" alt="" data-prev="cover_url">` : `<img alt="" data-prev="cover_url" style="display:none"><span class="muted small">No cover photo</span>`}</div>
+          <div class="ph logo">${m.logo_url ? `<img src="${esc(m.logo_url)}" alt="" data-prev="logo_url">` : `<img alt="" data-prev="logo_url" style="display:none">`}</div></div>
+        <div class="photo-fields">
+          <div><label>Cover photo</label><div class="row" style="flex-wrap:nowrap"><input name="cover_url" value="${esc(m.cover_url || '')}" placeholder="Upload or paste a link"><label class="btn ghost small" style="margin:0;flex:none">Upload<input type="file" accept="image/*" data-up="cover_url" hidden></label></div></div>
+          <div><label>Logo</label><div class="row" style="flex-wrap:nowrap"><input name="logo_url" value="${esc(m.logo_url || '')}" placeholder="Upload or paste a link"><label class="btn ghost small" style="margin:0;flex:none">Upload<input type="file" accept="image/*" data-up="logo_url" hidden></label></div></div></div>
+      </div>
+      <div class="card stack"><div class="row between"><h3>Opening hours</h3>
+          <label class="switch-row small"><label class="switch"><input type="checkbox" name="hours_on" ${m.hours_week ? 'checked' : ''}><span></span></label> Only take orders in these hours</label></div>
+        <p class="muted small">Outside these hours customers can still pre-order for a later time.</p>
+        <table class="set-table hours-table ${m.hours_week ? '' : 'off'}"><thead><tr><th>Day</th><th>Open</th><th>From</th><th>To</th></tr></thead><tbody>
+        ${DAYS.map((dn, i) => { const h = m.hours_week?.[i]; return `<tr><td><b>${dn}</b></td>
+          <td><label class="switch"><input type="checkbox" name="open_${i}" ${!m.hours_week || h ? 'checked' : ''} aria-label="Open on ${dn}"><span></span></label></td>
+          <td><input type="time" name="from_${i}" value="${h?.[0] || '07:00'}"></td><td><input type="time" name="to_${i}" value="${h?.[1] || '21:00'}"></td></tr>`; }).join('')}
+        </tbody></table>
+        <button type="button" class="btn ghost small" id="copy-mon" style="align-self:flex-start">Copy Monday to every day</button>
+      </div>
+      <div class="card stack"><h3>Delivery</h3>
+        <div style="max-width:220px"><label>Standard delivery fee (₱)</label><input type="number" min="0" step="1" name="delivery_fee" value="${m.delivery_fee}"></div>
+        <label style="margin-top:.5rem">Delivery areas <span class="muted small">(optional: customers pick an area and pay its fee; leave empty to deliver anywhere at the standard fee)</span></label>
+        <table class="set-table"><thead><tr><th>Area</th><th>Fee (₱)</th><th></th></tr></thead><tbody id="zones">${zones.map(zoneRow).join('')}</tbody></table>
+        <button type="button" class="btn ghost small" id="zone-add" style="align-self:flex-start">+ Add area</button>
+      </div>
+    </div></form>`;
+  const f = $('#shopset');
+  bindUploads(f); markDirty(f);
+  const syncHours = () => $('.hours-table', f).classList.toggle('off', !$('input[name=hours_on]', f).checked);
+  $('input[name=hours_on]', f).addEventListener('change', syncHours);
+  // write the customer-facing hours text from the table, e.g. "Mon–Sat 7:00 AM – 9:00 PM · Sun closed"
+  $('#hours-fill').onclick = () => {
+    const t12 = (hm) => { const [h, mm] = hm.split(':').map(Number); return `${((h + 11) % 12) + 1}:${String(mm).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+    const days = [1, 2, 3, 4, 5, 6, 0].map((i) => ({ i, v: $(`input[name=open_${i}]`, f).checked ? `${t12($(`input[name=from_${i}]`, f).value)} – ${t12($(`input[name=to_${i}]`, f).value)}` : 'closed' }));
+    const runs = [];
+    for (const d of days) { const last = runs[runs.length - 1]; if (last && last.v === d.v) last.to = d.i; else runs.push({ from: d.i, to: d.i, v: d.v }); }
+    const text = runs.length === 1 ? `Daily ${runs[0].v}` : runs.map((r) => `${DAYS[r.from]}${r.to !== r.from ? `–${DAYS[r.to]}` : ''} ${r.v}`).join(' · ');
+    $('input[name=hours]', f).value = text; f.dispatchEvent(new Event('input'));
+  };
+  $('#copy-mon').onclick = () => {
+    for (let i = 0; i < 7; i++) {
+      if (i === 1) continue;
+      $(`input[name=open_${i}]`, f).checked = $('input[name=open_1]', f).checked;
+      $(`input[name=from_${i}]`, f).value = $('input[name=from_1]', f).value;
+      $(`input[name=to_${i}]`, f).value = $('input[name=to_1]', f).value;
+    }
+    f.dispatchEvent(new Event('input'));
+  };
+  const bindZoneDel = () => $$('[data-zone-del]', f).forEach((b) => b.onclick = () => { b.closest('tr').remove(); f.dispatchEvent(new Event('input')); });
+  $('#zone-add').onclick = () => { $('#zones').insertAdjacentHTML('beforeend', zoneRow()); bindZoneDel(); $('#zones tr:last-child input').focus(); };
+  bindZoneDel();
+  onSubmit(f, async (d) => {
+    const hours_week = d.hours_on ? Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [i, d[`open_${i}`] ? [d[`from_${i}`], d[`to_${i}`]] : null])) : null;
+    if (hours_week) for (const [i, h] of Object.entries(hours_week)) if (h && h[0] >= h[1]) throw new Error(`${DAYS[i]}: closing time must be after opening time`);
+    const areas = $$('input[name=zone_area]', f).map((x) => x.value.trim());
+    const fees = $$('input[name=zone_fee]', f).map((x) => x.value);
+    const delivery_zones = areas.map((area, i) => ({ area, fee: Number(fees[i]) })).filter((z) => z.area);
+    if (delivery_zones.some((z) => !Number.isFinite(z.fee) || z.fee < 0)) throw new Error('Each delivery area needs a fee');
+    await api(`/api/staff/merchants/${m.id}`, { method: 'PUT', body: {
+      is_open: !!d.is_open, delivery_fee: Number(d.delivery_fee), tagline: d.tagline, hours: d.hours, address: d.address,
+      cover_url: d.cover_url, logo_url: d.logo_url, phone: d.phone, hours_week, delivery_zones } });
+    S.settingsDirty = false; toast(`${m.name} saved`); renderSettings(view, cur);
+  });
 }
 
 boot().catch((e) => { $('#view').innerHTML = `<div class="card">${esc(e.message)}</div>`; });
