@@ -424,17 +424,17 @@ async function renderNewOrder(view) {
 }
 
 // ---------------------------------------------------------------- products
+// Menu: a grid of items (rows, grouped by category) × shops (columns). Tap a cell to switch the item on/off at that
+// shop; tick items, a whole category, or use a shop column's menu to change many at once.
 async function renderProducts(view) {
   const { products } = await api('/api/staff/products');
   const mine = (p) => isAdmin() || S.me.merchant_ids.includes(p.merchant_id);
-  if (!isAdmin() && !S.me.merchant_ids.includes(Number(S.menuShop))) S.menuShop = S.me.merchant_id;
-  S.menuShop = S.menuShop ?? '';
-  S.menuCat = S.menuCat ?? '';
-  S.menuQ = S.menuQ ?? '';
-  const shop = Number(S.menuShop) || null;
+  const shops = myShops();
+  S.menuCat = S.menuCat ?? ''; S.menuQ = S.menuQ ?? ''; S.menuSel = S.menuSel || new Set(); S.menuShow = S.menuShow ?? 'all';
+  S.menuOpen = S.menuOpen || {};
   const cats = [...new Set(products.map((p) => p.category || 'Other'))];
   const stateAt = (p, mid) => (!p.merchant_ids.includes(mid) ? 'not_sold' : p.paused_ids.includes(mid) ? 'paused' : 'available');
-  const STATE_LABEL = { available: 'Available', paused: 'Paused', not_sold: 'Not sold' };
+  const short = (m) => m.name.replace("Jainin's ", '').replace(' & Pastries', '').replace(' Flower Shop', '');
   const fromP = (p) => {
     let min = p.price; let vary = false;
     for (const g of p.options || []) if (g.type === 'one' && g.choices.length) { const a = g.choices.map((c) => c.add); min += Math.min(...a); if (new Set(a).size > 1) vary = true; }
@@ -444,77 +444,161 @@ async function renderProducts(view) {
     const q = S.menuQ.toLowerCase();
     return products.filter((p) => (!S.menuCat || (p.category || 'Other') === S.menuCat)
       && (!q || `${p.name} ${p.category || ''} ${p.subcategory || ''}`.toLowerCase().includes(q))
-      && (isAdmin() || p.merchant_ids.some((id) => S.me.merchant_ids.includes(id))));
+      && (isAdmin() || p.merchant_ids.some((id) => S.me.merchant_ids.includes(id)))
+      && (S.menuShow === 'all' || (S.menuShow === 'off' ? shops.some((m) => stateAt(p, m.id) === 'paused') : !p.available)));
   };
+  const STATE_LABEL = { available: 'For sale', paused: 'Paused', not_sold: 'Not sold' };
+  const CELL = { available: ['on', 'For sale', '●'], paused: ['paused', 'Paused (sold out)', 'Paused'], not_sold: ['none', 'Not sold here', '—'] };
 
   view.innerHTML = `
-    <div class="row between"><h1>Menu & items</h1><button class="btn" id="add">+ Add item</button></div>
-    <p class="muted small" style="margin:.25rem 0 1rem">${isAdmin()
-      ? 'Pick a shop to switch items on or off there. <b>Paused</b> hides an item at that shop (sold out, not today); <b>Not sold</b> takes it off that shop\'s menu.'
-      : 'Switch items off when they run out at your shop and back on when they\'re ready. Only the shop that owns an item can change its price or photo.'}</p>
+    <div class="menu-head">
+      <h1>Menu & items</h1>
+      <div class="row" style="gap:8px;flex-wrap:nowrap">
+        <input id="f-q" type="search" placeholder="Search items" value="${esc(S.menuQ)}" style="width:220px">
+        <select id="f-cat" style="width:auto"><option value="">All categories</option>${cats.map((c) => `<option ${c === S.menuCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+        <select id="f-show" style="width:auto">
+          <option value="all" ${S.menuShow === 'all' ? 'selected' : ''}>All items</option>
+          <option value="off" ${S.menuShow === 'off' ? 'selected' : ''}>Paused somewhere</option>
+          <option value="unlisted" ${S.menuShow === 'unlisted' ? 'selected' : ''}>Hidden everywhere</option></select>
+        <button class="btn" id="add">+ Add item</button>
+      </div></div>
+    <div class="menu-legend small muted">
+      <span><span class="cell on">●</span> for sale</span><span><span class="cell paused">Paused</span> sold out / not today</span><span><span class="cell none">—</span> not sold at that shop</span>
+      <span>· Click a cell to switch it. ${isAdmin() ? 'Use the ▾ under a shop name to change a whole category or everything at that shop.' : 'Only admin can add items to a shop.'}</span></div>
     <div id="form-slot"></div>
-    <div class="row" style="margin-bottom:.75rem">
-      ${isAdmin() || multiShop() ? `<select id="f-shop" style="width:auto">${isAdmin() ? '<option value="">All shops (no switches)</option>' : ''}${myShops().map((m) => `<option value="${m.id}" ${m.id === shop ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
-      <select id="f-cat" style="width:auto"><option value="">All categories</option>${cats.map((c) => `<option ${c === S.menuCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
-      <input id="f-q" placeholder="Search items" value="${esc(S.menuQ)}" style="width:220px">
-    </div>
-    ${shop ? `<div class="card row between" id="bulk" style="margin-bottom:.75rem;padding:.6rem 1rem">
-      <span class="small"><b id="n-sel">0</b> selected · at <b>${esc(merchantName(shop))}</b></span>
-      <span class="row" style="gap:.4rem">
-        <button class="btn small ok" data-bulk="available">Make available</button>
+    <div class="card menu-grid-wrap" style="padding:0"><table class="menu-grid">
+      <thead><tr><th class="c-sel"><input type="checkbox" id="sel-all" aria-label="Select all shown"></th><th class="c-item">Item</th>
+        ${shops.map((m) => `<th class="c-shop" title="${esc(m.name)}"><div>${esc(short(m))}</div>
+          <button type="button" class="shop-menu-btn" data-shopmenu="${m.id}" aria-label="Change items at ${esc(m.name)}">▾</button></th>`).join('')}
+        <th class="c-listed" title="Shown on the online store at all">Listed</th><th class="c-edit"></th></tr></thead>
+      <tbody id="rows"></tbody></table></div>
+    <div class="bulk-bar" id="bulk" hidden>
+      <b id="n-sel">0</b> selected
+      <span class="muted small">at</span>
+      <span class="bulk-shops">${shops.map((m) => `<label class="no-choice"><input type="checkbox" name="bulk-shop" value="${m.id}" checked> ${esc(short(m))}</label>`).join('')}</span>
+      <span class="row" style="gap:6px;flex-wrap:nowrap;margin-left:auto">
+        <button class="btn small ok" data-bulk="available">Sell</button>
         <button class="btn small ghost" data-bulk="paused">Pause</button>
         ${isAdmin() ? '<button class="btn small ghost" data-bulk="not_sold">Stop selling</button>' : ''}
-      </span></div>` : ''}
-    <div class="card" style="padding:0;overflow-x:auto"><table>
-      <thead><tr>${shop ? '<th style="width:36px"><input type="checkbox" id="sel-all" aria-label="Select all shown"></th>' : ''}
-        <th>Item</th><th>Owner</th><th>Price</th>${shop ? `<th>At ${esc(merchantName(shop))}</th>` : '<th>Sold at</th>'}<th>Listed</th><th></th></tr></thead>
-      <tbody id="rows"></tbody></table></div>`;
+        <button class="btn small ghost" id="bulk-clear">Clear</button></span></div>
+    <div class="pop" id="pop" hidden></div>`;
 
+  const sel = S.menuSel;
   const draw = () => {
     const list = visible();
-    $('#rows').innerHTML = list.map((p) => {
-      const st = shop ? stateAt(p, shop) : null;
-      return `<tr>
-        ${shop ? `<td><input type="checkbox" class="sel" value="${p.id}" aria-label="Select ${esc(p.name)}"></td>` : ''}
-        <td><div class="row" style="gap:.6rem;flex-wrap:nowrap">
-          ${p.image_url ? `<img src="${esc(p.image_url)}" alt="" width="40" height="40" style="object-fit:contain;border-radius:10px;background:var(--surface-sunken)">` : '<span style="width:40px"></span>'}
+    const groups = [];
+    for (const p of list) { const c = p.category || 'Other'; let g = groups.find((x) => x.c === c); if (!g) groups.push(g = { c, items: [] }); g.items.push(p); }
+    $('#rows').innerHTML = groups.map((g) => {
+      const open = S.menuOpen[g.c] !== false;
+      const allSel = g.items.every((p) => sel.has(p.id));
+      return `<tr class="cat-row"><td class="c-sel"><input type="checkbox" data-catsel="${esc(g.c)}" ${allSel ? 'checked' : ''} aria-label="Select all in ${esc(g.c)}"></td>
+        <td class="c-item"><button type="button" class="cat-toggle" data-cattoggle="${esc(g.c)}">${open ? '▾' : '▸'} <b>${esc(g.c)}</b> <span class="muted small">${g.items.length}</span></button></td>
+        ${shops.map((m) => { const on = g.items.filter((p) => stateAt(p, m.id) === 'available').length;
+          return `<td class="c-shop"><button type="button" class="cat-count ${on === g.items.length ? 'all' : on ? 'some' : 'zero'}" data-catshop="${m.id}" data-cat="${esc(g.c)}" title="${on} of ${g.items.length} for sale at ${esc(m.name)}. Click to switch the whole category.">${on}/${g.items.length}</button></td>`; }).join('')}
+        <td></td><td></td></tr>` + (open ? g.items.map((p) => `<tr class="${sel.has(p.id) ? 'picked' : ''}">
+        <td class="c-sel"><input type="checkbox" class="sel" value="${p.id}" ${sel.has(p.id) ? 'checked' : ''} aria-label="Select ${esc(p.name)}"></td>
+        <td class="c-item"><div class="item-cell">
+          ${p.image_url ? `<img src="${esc(p.image_url)}" alt="" loading="lazy">` : '<span class="noimg"></span>'}
           <span><b>${esc(p.name)}</b>${p.badge ? ` <span class="pill badge-tag">${esc(p.badge)}</span>` : ''}
-          <div class="muted small">${esc(p.category || '')}${p.subcategory ? ' · ' + esc(p.subcategory) : ''}${p.options?.length ? ` · ${p.options.length} option group${p.options.length > 1 ? 's' : ''}` : ''}</div></span></div></td>
-        <td class="small">${esc(merchantName(p.merchant_id))}</td>
-        <td class="small">${fromP(p)}</td>
-        ${shop ? `<td>${st === 'not_sold' && !isAdmin() ? '' : `<select data-state="${p.id}" style="width:auto;min-height:36px;padding:4px 10px">
-            ${['available', 'paused', ...(isAdmin() ? ['not_sold'] : [])].map((k) => `<option value="${k}" ${k === st ? 'selected' : ''}>${STATE_LABEL[k]}</option>`).join('')}</select>`}</td>`
-          : `<td class="small">${p.merchant_ids.length} shop${p.merchant_ids.length === 1 ? '' : 's'}${p.paused_ids.length ? ` <span class="pill wait">${p.paused_ids.length} paused</span>` : ''}</td>`}
-        <td>${mine(p) ? `<input type="checkbox" data-avail="${p.id}" ${p.available ? 'checked' : ''} title="Listed on the online store" aria-label="Listed">` : (p.available ? 'Yes' : 'No')}</td>
-        <td>${mine(p) ? `<button class="btn ghost small" data-edit="${p.id}">Edit</button>` : ''}</td></tr>`;
-    }).join('') || `<tr><td colspan="7" class="muted">No items match.</td></tr>`;
-    $$('[data-edit]', view).forEach((b) => b.onclick = () => form(products.find((p) => p.id === Number(b.dataset.edit))));
-    $$('[data-avail]', view).forEach((cb) => cb.onchange = async () => {
-      try { await api(`/api/staff/products/${cb.dataset.avail}`, { method: 'PUT', body: { available: cb.checked } }); toast(cb.checked ? 'Listed on the store' : 'Hidden at every shop'); }
-      catch (e) { toast(e.message, true); cb.checked = !cb.checked; }
-    });
-    $$('[data-state]', view).forEach((sel) => sel.onchange = () => setState([Number(sel.dataset.state)], sel.value));
-    const cnt = () => { const n = $('#n-sel'); if (n) n.textContent = $$('.sel:checked', view).length; };
-    $$('.sel', view).forEach((c) => c.onchange = cnt);
-    const all = $('#sel-all'); if (all) { all.checked = false; all.onchange = () => { $$('.sel', view).forEach((c) => { c.checked = all.checked; }); cnt(); }; }
-    cnt();
+            <span class="muted small">${fromP(p)}${p.subcategory ? ` · ${esc(p.subcategory)}` : ''} · ${esc(merchantName(p.merchant_id).replace("Jainin's ", ''))}</span></span></div></td>
+        ${shops.map((m) => { const st = stateAt(p, m.id); const [cls, title, txt] = CELL[st];
+          const locked = st === 'not_sold' && !isAdmin();
+          return `<td class="c-shop"><button type="button" class="cell ${cls}" data-cell="${p.id}" data-shop="${m.id}" data-st="${st}" ${locked ? 'disabled' : ''} title="${title} at ${esc(m.name)}${locked ? '' : ' (click to change)'}">${txt}</button></td>`; }).join('')}
+        <td class="c-listed">${mine(p) ? `<label class="switch"><input type="checkbox" data-avail="${p.id}" ${p.available ? 'checked' : ''} aria-label="Listed on the store"><span></span></label>` : (p.available ? 'Yes' : 'No')}</td>
+        <td class="c-edit">${mine(p) ? `<button class="btn ghost small" data-edit="${p.id}">Edit</button>` : ''}</td></tr>`).join('') : '');
+    }).join('') || `<tr><td colspan="${shops.length + 4}" class="muted" style="padding:1rem">No items match.</td></tr>`;
+    const shown = list.map((p) => p.id);
+    const all = $('#sel-all'); all.checked = shown.length > 0 && shown.every((id) => sel.has(id)); all.indeterminate = !all.checked && shown.some((id) => sel.has(id));
+    $('#n-sel').textContent = sel.size; $('#bulk').hidden = !sel.size;
+    wire(list);
   };
-  const setState = async (ids, state) => {
+  const setState = async (ids, state, mids) => {
     try {
-      const r = await api('/api/staff/products/availability', { body: { merchant_id: shop, product_ids: ids, state } });
-      toast(`${r.changed} item${r.changed === 1 ? '' : 's'} set to ${STATE_LABEL[state].toLowerCase()} at ${merchantName(shop)}`);
-      renderProducts(view);
+      const r = await api('/api/staff/products/availability', { body: { merchant_ids: mids, product_ids: ids, state } });
+      const word = { available: 'for sale', paused: 'paused', not_sold: 'removed' }[state];
+      toast(r.changed ? `${r.changed} change${r.changed === 1 ? '' : 's'}: ${word} at ${mids.length === 1 ? merchantName(mids[0]) : `${mids.length} shops`}` : 'Nothing to change');
+      // update the local copy instead of reloading, so the page doesn't jump
+      for (const id of ids) {
+        const p = products.find((x) => x.id === id); if (!p) continue;
+        for (const mid of mids) {
+          const sold = p.merchant_ids.includes(mid);
+          if (state === 'available' && (sold || isAdmin())) { if (!sold) p.merchant_ids.push(mid); p.paused_ids = p.paused_ids.filter((x) => x !== mid); }
+          if (state === 'paused' && sold && !p.paused_ids.includes(mid)) p.paused_ids.push(mid);
+          if (state === 'not_sold') { p.merchant_ids = p.merchant_ids.filter((x) => x !== mid); p.paused_ids = p.paused_ids.filter((x) => x !== mid); }
+        }
+      }
+      draw();
     } catch (e) { toast(e.message, true); }
   };
-  draw();
-  const fs = $('#f-shop'); if (fs) fs.onchange = () => { S.menuShop = fs.value; renderProducts(view); };
-  $('#f-cat').onchange = (e) => { S.menuCat = e.target.value; draw(); };
-  $('#f-q').oninput = (e) => { S.menuQ = e.target.value; draw(); };
-  $$('[data-bulk]', view).forEach((b) => b.onclick = () => {
-    const ids = $$('.sel:checked', view).map((c) => Number(c.value));
-    if (!ids.length) return toast('Tick the items first', true);
-    setState(ids, b.dataset.bulk);
+  const pop = $('#pop');
+  const closePop = () => { pop.hidden = true; };
+  const openPop = (anchor, html, bind) => {
+    pop.innerHTML = html; pop.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    pop.style.top = `${window.scrollY + r.bottom + 4}px`;
+    pop.style.left = `${Math.min(window.scrollX + r.left, window.scrollX + document.documentElement.clientWidth - pop.offsetWidth - 12)}px`;
+    bind(pop);
+  };
+  if (!S.popBound) {
+    S.popBound = true;
+    document.addEventListener('click', (e) => { const pp = $('#pop'); if (pp && !pp.hidden && !pp.contains(e.target) && !e.target.closest('[data-shopmenu],[data-catshop]')) pp.hidden = true; });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { const pp = $('#pop'); if (pp) pp.hidden = true; } });
+  }
+
+  function wire(list) {
+    $$('[data-edit]', view).forEach((b) => b.onclick = () => form(products.find((p) => p.id === Number(b.dataset.edit))));
+    $$('[data-avail]', view).forEach((cb) => cb.onchange = async () => {
+      try { await api(`/api/staff/products/${cb.dataset.avail}`, { method: 'PUT', body: { available: cb.checked } });
+        products.find((p) => p.id === Number(cb.dataset.avail)).available = cb.checked ? 1 : 0;
+        toast(cb.checked ? 'Listed on the store' : 'Hidden at every shop'); }
+      catch (e) { toast(e.message, true); cb.checked = !cb.checked; }
+    });
+    // one cell: for sale ⇄ paused; not sold → for sale (admin)
+    $$('[data-cell]', view).forEach((b) => b.onclick = () => {
+      const st = b.dataset.st;
+      setState([Number(b.dataset.cell)], st === 'available' ? 'paused' : 'available', [Number(b.dataset.shop)]);
+    });
+    $$('.sel', view).forEach((c) => c.onchange = () => { c.checked ? sel.add(Number(c.value)) : sel.delete(Number(c.value)); draw(); });
+    $$('[data-catsel]', view).forEach((c) => c.onchange = () => {
+      list.filter((p) => (p.category || 'Other') === c.dataset.catsel).forEach((p) => (c.checked ? sel.add(p.id) : sel.delete(p.id))); draw();
+    });
+    $$('[data-cattoggle]', view).forEach((b) => b.onclick = () => { S.menuOpen[b.dataset.cattoggle] = S.menuOpen[b.dataset.cattoggle] === false; draw(); });
+    $('#sel-all').onchange = (e) => { list.forEach((p) => (e.target.checked ? sel.add(p.id) : sel.delete(p.id))); draw(); };
+    // category × shop: switch the whole category at that shop
+    $$('[data-catshop]', view).forEach((b) => b.onclick = () => {
+      const mid = Number(b.dataset.catshop); const ids = list.filter((p) => (p.category || 'Other') === b.dataset.cat).map((p) => p.id);
+      openPop(b, `<div class="pop-h">${esc(b.dataset.cat)} at ${esc(merchantName(mid))}</div>
+        <button data-act="available">Sell all ${ids.length}</button><button data-act="paused">Pause all</button>
+        ${isAdmin() ? '<button data-act="not_sold">Stop selling all</button>' : ''}`, (el) => $$('[data-act]', el).forEach((x) => x.onclick = () => { closePop(); setState(ids, x.dataset.act, [mid]); }));
+    });
+  }
+  // shop column menu: whole category or everything shown, at that shop
+  $$('[data-shopmenu]', view).forEach((b) => b.onclick = () => {
+    const mid = Number(b.dataset.shopmenu);
+    const shownIds = visible().map((p) => p.id);
+    const picked = [...sel];
+    openPop(b, `<div class="pop-h">${esc(merchantName(mid))}</div>
+      ${picked.length ? `<div class="pop-sub">${picked.length} selected item(s)</div><button data-act="available" data-scope="sel">Sell selected</button><button data-act="paused" data-scope="sel">Pause selected</button>${isAdmin() ? '<button data-act="not_sold" data-scope="sel">Stop selling selected</button>' : ''}` : ''}
+      <div class="pop-sub">All ${shownIds.length} items shown</div>
+      <button data-act="available" data-scope="shown">Sell all shown</button><button data-act="paused" data-scope="shown">Pause all shown</button>
+      ${isAdmin() ? '<button data-act="not_sold" data-scope="shown">Stop selling all shown</button>' : ''}`, (el) => $$('[data-act]', el).forEach((x) => x.onclick = () => {
+      const ids = x.dataset.scope === 'sel' ? picked : shownIds;
+      if (x.dataset.act !== 'available' && ids.length > 20 && !confirm(`${x.textContent} (${ids.length} items) at ${merchantName(mid)}?`)) return;
+      closePop(); setState(ids, x.dataset.act, [mid]);
+    }));
   });
+  $$('[data-bulk]', view).forEach((b) => b.onclick = () => {
+    const mids = $$('input[name=bulk-shop]:checked', view).map((x) => Number(x.value));
+    if (!mids.length) return toast('Tick at least one shop', true);
+    const act = b.dataset.bulk;
+    if (act === 'not_sold' && !confirm(`Stop selling ${sel.size} item(s) at ${mids.length} shop(s)?`)) return;
+    setState([...sel], act, mids);
+  });
+  $('#bulk-clear').onclick = () => { sel.clear(); draw(); };
+  $('#f-cat').onchange = (e) => { S.menuCat = e.target.value; draw(); };
+  $('#f-show').onchange = (e) => { S.menuShow = e.target.value; draw(); };
+  $('#f-q').oninput = (e) => { S.menuQ = e.target.value; draw(); };
+  draw();
 
   // options <-> text, one group per line:  "Size: Plain = 0 | Pork = 70"   add-ons start with "+":  "+ Add-ons: Bacon = 80 | Ham = 70"
   const optsToText = (opts) => (opts || []).map((g) => `${g.type === 'many' ? '+ ' : ''}${g.name}: ${g.choices.map((c) => `${c.label} = ${c.add}`).join(' | ')}`).join('\n');

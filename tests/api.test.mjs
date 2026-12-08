@@ -206,7 +206,7 @@ assert.equal((await cust('POST', '/api/checkout', { items: [{ product_id: pansit
 
 // per-shop availability
 assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id], state: 'available' })).changed, 0, 'shop cannot add items it does not sell');
-assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id, latte.id], state: 'available' })).changed, 2);
+assert.equal((await admin('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [pansit.id, latte.id], state: 'available' })).changed, 1, 'latte was already for sale there');
 r = await cust('GET', '/api/catalog');
 assert.deepEqual(r.products.find((p) => p.id === latte.id).merchant_ids, [1, 2, 5, 7]);
 assert.equal((await cafe2('POST', '/api/staff/products/availability', { merchant_id: 2, product_ids: [latte.id], state: 'paused' })).changed, 1);

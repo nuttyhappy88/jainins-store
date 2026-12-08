@@ -960,41 +960,49 @@ async function route(request, env, url) {
 
   // Per-shop availability for one or many items:
   // available = sold and orderable there; paused = sold there but switched off (e.g. sold out); not_sold = admin removes it
+  // Switch items on/off at one or more shops in one go:
+  //   available = for sale there, paused = temporarily off (sold out), not_sold = off that shop's menu (admin)
   if (p === '/api/staff/products/availability' && m === 'POST') {
     const s = await requireStaff(request, env, ['admin', 'merchant']);
     const b = await body(request);
-    const mid = int(b.merchant_id);
     const state = ['available', 'paused', 'not_sold'].includes(b.state) ? b.state : fail(400, 'Invalid state');
-    if (!canActOnMerchant(s, mid)) fail(403, 'You can only change items for your own shop');
+    const mids = [...new Set((Array.isArray(b.merchant_ids) ? b.merchant_ids : [b.merchant_id]).map(int).filter(Boolean))];
+    if (!mids.length) fail(400, 'Choose at least one shop');
+    for (const mid of mids) if (!canActOnMerchant(s, mid)) fail(403, 'You can only change items for your own shop');
     if (state === 'not_sold' && s.role !== 'admin') fail(403, 'Only admin can stop a shop from selling an item');
-    if (!(await env.DB.prepare('SELECT id FROM merchants WHERE id = ?').bind(mid).first())) fail(404, 'Shop not found');
-    const ids = [...new Set((Array.isArray(b.product_ids) ? b.product_ids : []).map(int).filter(Boolean))].slice(0, 500);
+    const ids = [...new Set((Array.isArray(b.product_ids) ? b.product_ids : []).map(int).filter(Boolean))].slice(0, 1000);
     if (!ids.length) fail(400, 'Choose at least one item');
     const { merchants, products } = await loadCatalog(env, true);
     const byId = new Map(products.map((x) => [x.id, x]));
-    const mm = merchants.find((x) => x.id === mid);
     const stmts = [];
     let changed = 0;
-    for (const id of ids) {
-      const pr = byId.get(id);
-      if (!pr) continue;
-      const soldThere = pr.merchant_ids.includes(mid);
-      const viaOwnBrand = pr.merchant_id === mid || (pr.brand_shared && merchants.find((x) => x.id === pr.merchant_id)?.brand === mm.brand);
-      if (state === 'available') {
-        if (!soldThere && s.role !== 'admin') continue; // shops can only switch on what they already sell
-        if (!soldThere) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_outlets (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
-        stmts.push(env.DB.prepare('DELETE FROM product_hidden WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
-      } else if (state === 'paused') {
-        if (!soldThere) continue;
-        stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_hidden (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
-      } else {
-        stmts.push(env.DB.prepare('DELETE FROM product_outlets WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
-        if (viaOwnBrand) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_hidden (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
-        else stmts.push(env.DB.prepare('DELETE FROM product_hidden WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+    for (const mid of mids) {
+      const mm = merchants.find((x) => x.id === mid);
+      if (!mm) fail(404, 'Shop not found');
+      for (const id of ids) {
+        const pr = byId.get(id);
+        if (!pr) continue;
+        const soldThere = pr.merchant_ids.includes(mid);
+        const paused = pr.paused_ids.includes(mid);
+        const viaOwnBrand = pr.merchant_id === mid || (pr.brand_shared && merchants.find((x) => x.id === pr.merchant_id)?.brand === mm.brand);
+        if (state === 'available') {
+          if (soldThere && !paused) continue;
+          if (!soldThere && s.role !== 'admin') continue; // shops can only switch on what they already sell
+          if (!soldThere) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_outlets (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
+          stmts.push(env.DB.prepare('DELETE FROM product_hidden WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+        } else if (state === 'paused') {
+          if (!soldThere || paused) continue;
+          stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_hidden (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
+        } else {
+          if (!soldThere && !viaOwnBrand) continue;
+          stmts.push(env.DB.prepare('DELETE FROM product_outlets WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+          if (viaOwnBrand) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO product_hidden (product_id, merchant_id) VALUES (?, ?)').bind(id, mid));
+          else stmts.push(env.DB.prepare('DELETE FROM product_hidden WHERE product_id = ? AND merchant_id = ?').bind(id, mid));
+        }
+        changed++;
       }
-      changed++;
     }
-    if (stmts.length) await env.DB.batch(stmts);
+    for (let i = 0; i < stmts.length; i += 90) await env.DB.batch(stmts.slice(i, i + 90));
     return json({ ok: true, changed });
   }
 
